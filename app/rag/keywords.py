@@ -79,10 +79,17 @@ class KeywordFocus:
             return cls()
         # Keep a rejected topic out even if it remains in the model's slot history.
         before = ""
+        excluded_compounds: list[str] = []
         if "말고" in raw:
             pre_malgo = raw.rsplit("말고", 1)[0]
             # 직전 절/명사구만 배제 대상으로 삼고, 앞선 사용자 배경 조건(장애 등록·수급 상태 등)은 유지한다.
-            before = re.split(r"[,.\?!]|(?:있는데|는데|인데|이면|면)\s+", pre_malgo)[-1]
+            before = re.split(r"[,.\?!]|(?:있는데|는데|인데|이면|면)\s+", pre_malgo)[-1].strip()
+            # '노인일자리 말고', '장애인연금 말고' 같은 복합어는 불용어·토큰 분해 전 원형 배제어로 보존한다.
+            raw_nouns = re.findall(r"[가-힣]{2,15}", before)
+            if raw_nouns:
+                last_noun = re.sub(r"(?:이랑|하고|에서|으로|은|는|이|가|을|를|도|만|랑|와|과|에|의)$", "", raw_nouns[-1])
+                if len(last_noun) >= 2 and last_noun not in BROAD and last_noun not in GENERIC:
+                    excluded_compounds.append(compact(last_noun))
         correction = re.split(r"(?:이?아니라|이?아니고|제외하고|빼고)", topic)
         if len(correction) > 1:
             before += " " + " ".join(correction[:-1])
@@ -95,9 +102,12 @@ class KeywordFocus:
             return cls((parts, ("수술",)), strict=True, ambiguous=len(sites) > 1)
 
         words = content_words(topic)
-        if not words and not before:
+        if not words and not before and not excluded_compounds:
             return cls()
-        rejected = tuple(w for w in content_words(before) if w not in words) if before else ()
+        if excluded_compounds:
+            rejected = tuple(dict.fromkeys(excluded_compounds))
+        else:
+            rejected = tuple(w for w in content_words(before) if w not in words) if before else ()
         normalized = compact(topic)
         aliases = [(compact(a), compact(b)) for a, b in PROGRAM_ALIASES.items()
                    if len(a) >= 2 and compact(a) in normalized and compact(b) != "요금감면"]
@@ -162,6 +172,17 @@ class KeywordFocus:
         if not self.groups and not self.excluded and not self.strict:
             return hits
         scored = [(score, hit) for hit in hits if (score := self.score(hit)) is not None]
+        if not scored:
+            return []
+        has_rerank = any(hit.get("rerank_score") is not None for _, hit in scored)
+        if has_rerank and not self.strict:
+            # 간결한 주제(1~2개 그룹)가 제목에 정확히 일치하는 후보가 있으면 우선 보존하고, 그 외엔 크로스인코더 순위를 신뢰한다.
+            if 1 <= len(self.groups) <= 2:
+                title_hits = [(score, hit) for score, hit in scored if score.title == len(self.groups)]
+                if title_hits:
+                    scored = title_hits
+            scored.sort(key=lambda pair: float(pair[1].get("rerank_score", -999.0)), reverse=True)
+            return [hit for _, hit in scored]
         scored.sort(key=lambda pair: pair[0], reverse=True)
         # Preserve semantic search when the user supplied no literal document match.
         if scored and scored[0][0].title == len(self.groups) and scored[0][0].phrase:

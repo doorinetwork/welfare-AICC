@@ -111,10 +111,10 @@ class HybridWelfareSearch:
                 matches = conn.execute(PROVINCES_FOR_DISTRICT, {"district": district}).scalars().all()
                 if len(matches) == 1:
                     province = matches[0]
-            regional = bool(province and district)
+            regional = bool(province)
             if slots.region_sido == "전라남도" and district in GWANGJU_DISTRICTS:
                 regional = False
-            if slots.region_sido == "광주광역시" and district not in GWANGJU_DISTRICTS:
+            if slots.region_sido == "광주광역시" and district and district not in GWANGJU_DISTRICTS:
                 regional = False
 
         program = slots.service_name or ""
@@ -188,7 +188,13 @@ class HybridWelfareSearch:
                         ranks = best_ranks[channel]
                         rank = 0
                         for row in rows:
-                            candidate = {"serv_id": row.payload["serv_id"], "serv_nm": row.payload["serv_nm"]}
+                            serv_nm = row.payload.get("serv_nm") or ""
+                            if row.payload.get("source") == "지자체":
+                                if slots.region_sido == "전라남도" and serv_nm.startswith("광주광역시"):
+                                    continue
+                                if slots.region_sido == "광주광역시" and serv_nm.startswith("전라남도"):
+                                    continue
+                            candidate = {"serv_id": row.payload["serv_id"], "serv_nm": serv_nm}
                             if channel == "vector":
                                 similarity = 1 - row.distance
                                 candidate.update(similarity=similarity, accepted=similarity >= MIN_COSINE_SIMILARITY)
@@ -232,8 +238,10 @@ class HybridWelfareSearch:
                 default=0,
             )
 
+        exact_ids = [doc_id for doc_id in documents if matched[doc_id] == 2]
         matching_ids = [doc_id for doc_id in documents if matched[doc_id]]
-        eligible = matching_ids or list(documents)
+        # 정확 제목 일치(matched==2)만 후보 집합을 한정하고, 부분 일치(matched==1)는 리랭커 후보(24건)에 포함하되 타 후보를 폐기하지 않는다.
+        eligible = exact_ids or list(documents)
         ranked = sorted(eligible, key=lambda doc_id: (
             -matched[doc_id], -scores[doc_id], doc_id not in canonical_ids, doc_id,
         ))
@@ -244,6 +252,7 @@ class HybridWelfareSearch:
             for doc_id in ranked
         ])
 
+        relevance: dict[int, float] = {}
         if self.settings.reranker_model and canonical_query and ranked:
             try:
                 with search_stage("rerank", model=self.settings.reranker_model) as result:
@@ -252,7 +261,7 @@ class HybridWelfareSearch:
                         candidates, self._rerank(canonical_query, [bodies[doc_id] for doc_id in candidates]),
                         strict=True,
                     ))
-                    ranked = sorted(candidates, key=lambda doc_id: (-matched[doc_id], -relevance[doc_id]))
+                    ranked = sorted(candidates, key=lambda doc_id: (-(matched[doc_id] == 2), -relevance[doc_id]))
                     result["ranked"] = [
                         {"serv_id": documents[doc_id]["serv_id"], "score": relevance[doc_id]}
                         for doc_id in ranked
@@ -264,9 +273,16 @@ class HybridWelfareSearch:
             record("rerank", "skipped", reason="model_or_candidates_unavailable")
 
         selected = ranked[:limit]
-        if matching_ids:
+        if exact_ids or (matching_ids and all(matched[doc_id] for doc_id in selected)):
             # 한 제도군에서 중앙 기준과 지역 추가 지원이 함께 검색된 경우 중앙이 먼저다.
             selected.sort(key=lambda doc_id: documents[doc_id]["source"] != "중앙부처")
         method = "hybrid" if len(executed) == 2 else next(iter(executed))
         record("hybrid_selection", "completed", selected=[documents[doc_id]["serv_id"] for doc_id in selected])
-        return [{**documents[doc_id], "retrieval": method} for doc_id in selected]
+        return [
+            {
+                **documents[doc_id],
+                "retrieval": method,
+                **({"rerank_score": round(float(relevance[doc_id]), 4)} if doc_id in relevance else {}),
+            }
+            for doc_id in selected
+        ]
