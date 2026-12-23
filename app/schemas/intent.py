@@ -60,6 +60,7 @@ VALID_BENEFIT_STATUSES = tuple(POLICY["slot_catalog"]["benefit_status"])
 VALID_HOUSING_TENURES = tuple(POLICY["slot_catalog"]["housing_tenure"])
 VALID_LTC_GRADES = tuple(POLICY["slot_catalog"]["ltc_grade"])
 VALID_DEMENTIA_DX = tuple(POLICY["slot_catalog"]["dementia_dx"])
+VALID_DISABILITY_REGS = tuple(POLICY["slot_catalog"].get("disability_reg", ("있음", "없음")))
 VALID_UTILITY_TYPES = tuple(POLICY["slot_catalog"]["utility_type"])
 VALID_CALLER_ROLES = tuple(POLICY["slot_catalog"]["caller_role"])
 
@@ -121,6 +122,7 @@ PROFILE_SCALAR_KEYS = (
     "housing_tenure",
     "ltc_grade",
     "dementia_dx",
+    "disability_reg",
     "caller_role",
 )
 PROFILE_LIST_KEYS = ("household_type",)
@@ -143,6 +145,7 @@ class WelfareSlots(BaseModel):
     housing_tenure: Optional[str] = Field(default=None, description="주거 점유 형태 (자가, 전세, 월세, 공공임대)")
     ltc_grade: Optional[str] = Field(default=None, description="장기요양 등급 상태 (등급 있음, 없음, 신청 중)")
     dementia_dx: Optional[str] = Field(default=None, description="치매 진단 상태 (진단 받음, 검사 전)")
+    disability_reg: Optional[str] = Field(default=None, description="장애 등록 여부 (있음, 없음)")
     caller_role: Optional[str] = Field(default=None, description="문의자 역할 (본인, 가족·대리인, 조력자)")
 
     # 용건 전용 슬롯 (새 복지 주제로 전환 시 초기화)
@@ -221,6 +224,8 @@ class UnifiedLLMOutput(BaseModel):
             self.slots.ltc_grade = _normalize_ltc_grade(self.slots.ltc_grade)
         if self.slots.dementia_dx and self.slots.dementia_dx not in VALID_DEMENTIA_DX:
             self.slots.dementia_dx = _normalize_dementia_dx(self.slots.dementia_dx)
+        if self.slots.disability_reg and self.slots.disability_reg not in VALID_DISABILITY_REGS:
+            self.slots.disability_reg = _normalize_disability_reg(self.slots.disability_reg)
         if self.slots.utility_type and self.slots.utility_type not in VALID_UTILITY_TYPES:
             self.slots.utility_type = _normalize_utility_type(self.slots.utility_type)
         if self.slots.caller_role and self.slots.caller_role not in VALID_CALLER_ROLES:
@@ -706,7 +711,7 @@ def _normalize_household(raw: str) -> Optional[str]:
         ("독거", "1인가구"), ("혼자", "1인가구"), ("1인", "1인가구"),
         ("보훈", "보훈대상자"), ("유공자", "보훈대상자"),
         ("기초수급", "저소득"), ("차상위", "저소득"), ("저소득", "저소득"),
-        ("장애", "장애인"), ("다자녀", "다자녀"),
+        ("다자녀", "다자녀"),
     ]:
         if kw in r:
             return val
@@ -787,6 +792,17 @@ def _normalize_dementia_dx(raw: str) -> Optional[str]:
     return None
 
 
+def _normalize_disability_reg(raw: str) -> Optional[str]:
+    r = raw.replace(" ", "").strip()
+    if raw.strip() in VALID_DISABILITY_REGS:
+        return raw.strip()
+    if any(k in r for k in ("미등록", "등록안", "없음", "없다", "없어")):
+        return "없음"
+    if any(k in r for k in ("등록", "있음", "중증", "경증", "장애인")):
+        return "있음"
+    return None
+
+
 def _normalize_utility_type(raw: str) -> Optional[str]:
     r = raw.replace(" ", "").strip()
     if r in VALID_UTILITY_TYPES:
@@ -807,6 +823,18 @@ MEDICAL_SEARCH_TERMS = ("수술", "의료비")
 NO_ALONE_RE = re.compile(r"혼자\s*(?:안\s*살|아니|가\s*아니)")
 LTC_NO_GRADE_RE = re.compile(r"(?:장기요양\s*)?등급[은이가도을]?\s*(?:아직\s*)?(?:없|안\s*받|못\s*받)")
 LTC_SPECULATIVE_RE = re.compile(r"[1-5]등급[은이가도]?\s*(?:나오겠|나올까|될까|맞|인가)")
+DISABILITY_NONE_RE = re.compile(
+    r"장애(?:인)?\s*(?:등록|등급)[은이가도을]?\s*(?:아직\s*)?(?:없|안\s*했|안\s*돼|못\s*받)|미등록\s*장애"
+)
+DISABILITY_REG_RE = re.compile(
+    r"(?:등록\s*장애인|장애(?:인)?\s*등록[이가은을]?\s*(?:돼|되어|됐|했|있)"
+    r"|(?:중증|경증)\s*장애(?:가\s*있|\s*등록)|장애\s*등급[이가은]?\s*있)"
+)
+EXPLICIT_BENEFIT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"생계\s*급여(?:를|는|도)?\s*(?:받고|받는\s*중|타고|수급\s*(?:중|자|하고))"), "생계"),
+    (re.compile(r"주거\s*급여(?:를|는|도)?\s*(?:받고|받는\s*중|타고|수급\s*(?:중|자|하고))"), "주거"),
+    (re.compile(r"의료\s*급여(?:는|가|도)?\s*아니.{0,12}(?:일반\s*)?건강\s*보험"), "없음"),
+)
 SELF_REPAIR_BETWEEN_RE = re.compile(r"아니|말고")
 HOUSING_GENERIC_COMPARE_RE = re.compile(
     r"(?:월세나\s*전세|전세나\s*월세|(?:월세|전세|자가|집)\s*(?:사는|있는)\s*사람"
@@ -887,6 +915,7 @@ def extract_slots_rule(text: str) -> WelfareSlots:
         "housing_tenure": None,
         "ltc_grade": None,
         "dementia_dx": None,
+        "disability_reg": None,
         "caller_role": None,
         "service_name": None,
         "interest_theme": [],
@@ -973,13 +1002,18 @@ def extract_slots_rule(text: str) -> WelfareSlots:
         if kw in focus_text and val not in data["household_type"]:
             data["household_type"].append(val)
 
-    # 현재 수급 자격 (@BENEFIT)
+    # 현재 수급 자격 (@BENEFIT — 명시적 수급 진술 및 명시적 의료급여 부정 건강보험 한정)
     compact_focus = focus_text.replace(" ", "")
     for kw, val in BENEFIT_KEYWORDS:
         _, match, tail = compact_focus.partition(kw)
         if match and not UNCONFIRMED_BENEFIT_RE.match(tail):
             data["benefit_status"] = val
             break
+    if data["benefit_status"] is None:
+        for pat, val in EXPLICIT_BENEFIT_PATTERNS:
+            if pat.search(focus_text):
+                data["benefit_status"] = val
+                break
 
     # 주거 점유 형태 (@HOUSING — 단어 경계·제도명/일반비교 제외)
     data["housing_tenure"] = _extract_housing_tenure(focus_text)
@@ -996,6 +1030,12 @@ def extract_slots_rule(text: str) -> WelfareSlots:
         data["dementia_dx"] = "진단 받음"
     elif any(k in compact_focus for k in ("아직검사전", "치매검사전")):
         data["dementia_dx"] = "검사 전"
+
+    # 장애 등록 여부 (단순 장애인 제도 문의는 제외하고 본인 등록·보유 진술만 추출)
+    if DISABILITY_NONE_RE.search(focus_text):
+        data["disability_reg"] = "없음"
+    elif DISABILITY_REG_RE.search(focus_text):
+        data["disability_reg"] = "있음"
 
     # 감면 대상 요금 항목 (@UTILITY)
     for kw, val in UTILITY_KEYWORDS:
