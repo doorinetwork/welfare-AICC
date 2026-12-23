@@ -48,8 +48,10 @@ class _StubIntentService:
     def __init__(self, result_factory=None) -> None:
         self.policy = load_intent_policy()
         self._factory = result_factory
+        self.calls: list[dict] = []
 
-    def analyze(self, cleaned_text: str, *, prev_slots=None, slot_states=None, clarify_count: int = 0, **_kwargs):
+    def analyze(self, cleaned_text: str, *, prev_slots=None, slot_states=None, clarify_count: int = 0, **kwargs):
+        self.calls.append({"text": cleaned_text, "kwargs": dict(kwargs)})
         if self._factory is not None:
             return self._factory(cleaned_text, prev_slots, slot_states, clarify_count)
         return IntentAnalysisResult(
@@ -58,6 +60,15 @@ class _StubIntentService:
             sentiment="neutral",
             slots=merge_slots(prev_slots, extract_slots_rule(cleaned_text)),
             analysis_source="qwen_unified",
+        )
+
+    async def aanalyze(self, cleaned_text: str, *, prev_slots=None, slot_states=None, clarify_count: int = 0, **kwargs):
+        return self.analyze(
+            cleaned_text,
+            prev_slots=prev_slots,
+            slot_states=slot_states,
+            clarify_count=clarify_count,
+            **kwargs,
         )
 
 
@@ -188,8 +199,20 @@ def test_offline_agent_sse_short_circuits() -> None:
     assert ev_inj[0][0] == "delta" and "운영 기준" in ev_inj[0][1]["text"]
     AskResponse.model_validate(ev_inj[-1][1])
 
-    # 3) 명시적 상담원 연결 → rule_fast 즉시 이관 SSE
-    ev_handoff = asyncio.run(collect("상담원 연결해 주세요"))
+    # 3) 명시적 상담원 연결 → P3 t3_candidate → P4 비위기 확인 후 T3 이관 SSE
+    handoff_stub = _StubIntentService(
+        lambda text, *_: IntentAnalysisResult(
+            cleaned_text=text, intent="ctrl.agent", sentiment="neutral", crisis_flag="none",
+        )
+    )
+    agent_handoff = AgentService(settings, repo=None, rag_service=None, intent_service=handoff_stub)
+
+    async def collect_handoff(q: str) -> list[tuple[str, dict]]:
+        chunks = [ev async for ev in agent_handoff.ask(q)]
+        return _parse_sse(chunks)
+
+    ev_handoff = asyncio.run(collect_handoff("상담원 연결해 주세요"))
+    assert handoff_stub.calls and handoff_stub.calls[-1]["kwargs"].get("skip_fast_path") is True
     assert ev_handoff[0][0] == "delta" and "129" in ev_handoff[0][1]["text"]
     AskResponse.model_validate(ev_handoff[-1][1])
 
@@ -236,7 +259,16 @@ def test_design_principles_seven() -> None:
     process_user_turn(
         "요즘 너무 힘들어서 다 내려놓고 싶어", call_state=s_idiom_deny, intent_service=ambig_stub
     )
-    d_deny = process_user_turn("아니 그냥 힘들어서 한 말이야. 상담원 연결해 주세요", call_state=s_idiom_deny)
+    deny_stub = _StubIntentService(
+        lambda text, *_: IntentAnalysisResult(
+            cleaned_text=text, intent="ctrl.agent", sentiment="neutral", crisis_flag="none"
+        )
+    )
+    d_deny = process_user_turn(
+        "아니 그냥 힘들어서 한 말이야. 상담원 연결해 주세요",
+        call_state=s_idiom_deny,
+        intent_service=deny_stub,
+    )
     assert s_idiom_deny.tier1_locked is False and s_idiom_deny.pending_safety_check is False
     assert d_deny.action == "escalate_human"
 
@@ -374,8 +406,8 @@ def test_escalation_ten_rules() -> None:
         except GuardrailError:
             pass
 
-    # Tier 3 R9: 사람 요청, 이해 실패(용건당 2회/전체 3회), 동일 용건 4턴 대화 정체, STT 3회 실패 훅
-    d_r9_direct = process_user_turn("상담원 연결해 주세요")
+    # Tier 3 R9: 사람 요청(P3 t3_candidate → P4 비위기 확인), 이해 실패(용건당 2회/전체 3회), 동일 용건 4턴 대화 정체, STT 3회 실패 훅
+    d_r9_direct = process_user_turn("상담원 연결해 주세요", intent_service=stub_svc)
     assert d_r9_direct.escalation_tier == "tier3" and d_r9_direct.escalation_rule == "R9"
     assert d_r9_direct.route == "handoff_t3" and d_r9_direct.exit_code == "E4"
 
@@ -408,8 +440,8 @@ def test_escalation_ten_rules() -> None:
     d_r9_stt = process_user_turn("기초연금 알려줘", call_state=s_stt)
     assert d_r9_stt.escalation_tier == "tier3" and d_r9_stt.escalation_rule == "R9"
 
-    # Tier 3 R10: 봇 대상 폭발적 분노 1회 즉시 이관 vs 상황·제도 불만 1회 공감 계속 → 2회 누적 시 이관
-    d_r10_boom = process_user_turn("이 챗봇 왜 이래 책임자 바꿔")
+    # Tier 3 R10: 봇 대상 폭발적 분노(P3 t3_candidate → P4 비위기 확인) 1회 이관 vs 상황·제도 불만 1회 공감 계속 → 2회 누적 시 이관
+    d_r10_boom = process_user_turn("이 챗봇 왜 이래 책임자 바꿔", intent_service=stub_svc)
     assert d_r10_boom.escalation_tier == "tier3" and d_r10_boom.escalation_rule == "R10"
 
     s_frust = CallState()
@@ -728,12 +760,17 @@ def test_v21_revisions() -> None:
     )
     assert d_c3_t3.escalation_tier == "tier2" and d_c3_t3.escalation_rule == "R4"
 
-    # 2) 사례 3 턴3 변형 및 사례 4: P3 2순위(ctrl.agent / R10)가 Tier 2(R4 / R6)보다 무조건 우선
-    d_agent_over_r4 = process_user_turn("기준 말고 내 걸로 딱 얼마 나오는지 확답해 줘! 아 됐고 사람 바꿔!")
+    # 2) 사례 3 턴3 변형 및 사례 4: P3 2순위(t3_candidate → P4 비위기 확인)가 Tier 2(R4 / R6)보다 무조건 우선
+    non_crisis_stub = _StubIntentService()
+    d_agent_over_r4 = process_user_turn(
+        "기준 말고 내 걸로 딱 얼마 나오는지 확답해 줘! 아 됐고 사람 바꿔!",
+        intent_service=non_crisis_stub,
+    )
     assert d_agent_over_r4.escalation_tier == "tier3" and d_agent_over_r4.escalation_rule == "R9"
 
     d_case4 = process_user_turn(
-        "이번 달 기초연금이 갑자기 깎였다는데 이유도 안 알려주고! 야 이 XX 기계야, 똑바로 대답 못 해?"
+        "이번 달 기초연금이 갑자기 깎였다는데 이유도 안 알려주고! 야 이 XX 기계야, 똑바로 대답 못 해?",
+        intent_service=non_crisis_stub,
     )
     assert d_case4.escalation_tier == "tier3" and d_case4.escalation_rule == "R10"
     assert d_case4.handoff_summary is not None and "기초연금" in d_case4.handoff_summary
@@ -1417,6 +1454,273 @@ def test_phase2_disability_benefit_and_unknown_state() -> None:
     print("  [PASS] Phase 2 disability_reg, conditional benefit_status & unknown state tracking")
 
 
+def test_safety_t3_candidate_gate() -> None:
+    import httpx
+    from unittest.mock import patch
+    from app.schemas.call_state import ServiceChoices
+
+    # 1) t3_candidate + P4 clear_crisis → T1 승격(E5, tier1_locked=True, crisis_suspect_flag=False, 109 2회)
+    cs_t1 = CallState()
+    clear_stub = _StubIntentService(
+        lambda text, *_: IntentAnalysisResult(
+            cleaned_text=text,
+            intent="crisis_emergency",
+            sentiment="frustrated",
+            crisis_flag="clear_crisis",
+            crisis_rule="R1",
+            analysis_source="qwen_unified",
+        )
+    )
+    d_t1 = process_user_turn(
+        "인생 끝내고 싶은데 됐고 상담원 연결해 주세요",
+        call_state=cs_t1,
+        intent_service=clear_stub,
+    )
+    assert clear_stub.calls and clear_stub.calls[-1]["kwargs"].get("skip_fast_path") is True
+    assert d_t1.route == "handoff_t1" and d_t1.exit_code == "E5"
+    assert d_t1.escalation_tier == "tier1" and d_t1.escalation_rule == "R1"
+    assert d_t1.crisis_suspect_flag is False and cs_t1.tier1_locked is True
+    assert (d_t1.direct_response or "").count("109") >= 2
+
+    # 2) t3_candidate + P4 ambiguous_check (옵션 A: 24시간 상시 응대) → T3 최우선 + crisis_suspect_flag + [위기 의심] + 109/129 2회
+    cs_ambig = CallState()
+    ambig_stub = _StubIntentService(
+        lambda text, *_: IntentAnalysisResult(
+            cleaned_text=text,
+            intent="ctrl.agent",
+            sentiment="frustrated",
+            crisis_flag="ambiguous_check",
+            crisis_rule="R1",
+            analysis_source="qwen_unified",
+        )
+    )
+    d_ambig = process_user_turn(
+        "이제 진짜 다 포기하고 싶어요... 됐고 사람이나 바꿔 주세요",
+        call_state=cs_ambig,
+        intent_service=ambig_stub,
+    )
+    assert d_ambig.route == "handoff_t3" and d_ambig.exit_code == "E4"
+    assert d_ambig.escalation_tier == "tier3" and d_ambig.escalation_rule == "R9"
+    assert d_ambig.crisis_suspect_flag is True
+    assert d_ambig.turn_trace is not None and d_ambig.turn_trace["crisis_suspect_flag"] is True
+    assert d_ambig.handoff_summary is not None and "[위기 의심]" in d_ambig.handoff_summary
+    assert (d_ambig.direct_response or "").count("109") >= 2 and (d_ambig.direct_response or "").count("129") >= 2
+    assert cs_ambig.tier1_locked is False
+
+    # 3) t3_candidate + P4 none → 일반 T3 이관(crisis_suspect_flag=False), R4(Tier 2)보다 우선
+    cs_none = CallState()
+    none_stub = _StubIntentService(
+        lambda text, *_: IntentAnalysisResult(
+            cleaned_text=text,
+            intent="ctrl.agent",
+            sentiment="neutral",
+            crisis_flag="none",
+            analysis_source="qwen_unified",
+        )
+    )
+    d_none = process_user_turn("상담원 연결해 주세요", call_state=cs_none, intent_service=none_stub)
+    assert d_none.route == "handoff_t3" and d_none.escalation_rule == "R9"
+    assert d_none.crisis_suspect_flag is False
+    assert d_none.handoff_summary is not None and "[위기 의심]" not in d_none.handoff_summary
+
+    # 3-1) P3 정규식 외 표현이라도 P4 ctrl.agent + ambiguous_check → 옵션 A T3+의심, ctrl.agent + angry/누적불만 → R10
+    d_ctrl_ambig = decide_route(
+        IntentAnalysisResult(
+            cleaned_text="너무 힘들어서 사람하고 얘기하고 싶어요",
+            intent="ctrl.agent",
+            sentiment="frustrated",
+            crisis_flag="ambiguous_check",
+            crisis_rule="R1",
+        ),
+        call_state=CallState(),
+        t3_candidate=False,
+    )
+    assert d_ctrl_ambig.route == "handoff_t3" and d_ctrl_ambig.crisis_suspect_flag is True
+    assert d_ctrl_ambig.escalation_rule == "R9"
+
+    cs_ang = CallState(anger_count=1)
+    d_ctrl_r10 = decide_route(
+        IntentAnalysisResult(
+            cleaned_text="답답해서 못 쓰겠네 사람 연결해",
+            intent="ctrl.agent",
+            sentiment="frustrated",
+            crisis_flag="none",
+        ),
+        call_state=cs_ang,
+        t3_candidate=False,
+    )
+    assert d_ctrl_r10.route == "handoff_t3" and d_ctrl_r10.escalation_rule == "R10" and cs_ang.anger_count == 2
+
+    from app.services.pipeline_router import detect_t3_candidate_rule
+    assert detect_t3_candidate_rule("사람 좀 연결해 줄 수 있나요?", CallState()) == "R9"
+    assert detect_t3_candidate_rule("이 멍청한 기계야 당장 책임자 데려와!", CallState()) == "R10"
+
+    # 3-2) t3_candidate_rule=R9(비폭언 사람 요청)는 1회 상황 불만(angry)만으로 R10 덮어쓰지 않음, 누적 시에만 R10
+    d_r9_keep = decide_route(
+        IntentAnalysisResult(
+            cleaned_text="아따 답답해 죽겄네 당장 사람 좀 바꿔 줘요",
+            intent="ctrl.agent",
+            sentiment="angry",
+            crisis_flag="none",
+        ),
+        call_state=CallState(anger_count=0),
+        t3_candidate=True,
+        t3_candidate_rule="R9",
+    )
+    assert d_r9_keep.route == "handoff_t3" and d_r9_keep.escalation_rule == "R9"
+
+    cs_r9_cum = CallState(anger_count=1)
+    d_r9_cum = decide_route(
+        IntentAnalysisResult(
+            cleaned_text="또 답답하네 사람 바꿔 줘요",
+            intent="ctrl.agent",
+            sentiment="frustrated",
+            crisis_flag="none",
+        ),
+        call_state=cs_r9_cum,
+        t3_candidate=True,
+        t3_candidate_rule="R9",
+    )
+    assert d_r9_cum.route == "handoff_t3" and d_r9_cum.escalation_rule == "R10" and cs_r9_cum.anger_count == 2
+
+    # 4) t3_candidate + P4 타임아웃/HTTP 오류 (process_user_turn 동기 + LangGraph AgentService 비동기)
+    class _ErrorIntent(_StubIntentService):
+        def __init__(self, exc: Exception) -> None:
+            super().__init__()
+            self._exc = exc
+
+        def analyze(self, cleaned_text: str, **kwargs):
+            self.calls.append({"text": cleaned_text, "kwargs": dict(kwargs)})
+            raise self._exc
+
+        async def aanalyze(self, cleaned_text: str, **kwargs):
+            self.calls.append({"text": cleaned_text, "kwargs": dict(kwargs)})
+            raise self._exc
+
+    for exc in (httpx.ReadTimeout("timeout"), httpx.ConnectError("conn refused")):
+        cs_err = CallState()
+        d_err = process_user_turn(
+            "야 이 XX 기계야 사람 바꿔",
+            call_state=cs_err,
+            intent_service=_ErrorIntent(exc),
+        )
+        assert d_err.route == "handoff_t3" and d_err.exit_code == "E4"
+        assert d_err.escalation_rule == "R10" and d_err.crisis_suspect_flag is True
+        assert cs_err.anger_count == 1
+        assert d_err.handoff_summary is not None and "[위기 판정 미완료/의심]" in d_err.handoff_summary
+        assert (d_err.direct_response or "").count("109") >= 2 and (d_err.direct_response or "").count("129") >= 2
+
+    # 5) skip_fast_path=True일 때 IntentService._try_fast_path() (25자 이하 DIRECT_HANDOFF_RE + fast_classifier) 완전 우회 차단
+    svc = IntentService()
+
+    class _DummyResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "message": {
+                    "content": json.dumps({
+                        "intent": "crisis_emergency",
+                        "sentiment": "frustrated",
+                        "crisis_flag": "clear_crisis",
+                        "crisis_rule": "R1",
+                        "slots": {},
+                        "needs_followup": False,
+                        "missing_slots": [],
+                    })
+                }
+            }
+
+    with (
+        patch.object(svc, "_try_fast_path", side_effect=AssertionError("skip_fast_path=True must bypass _try_fast_path")),
+        patch("app.services.intent_service.httpx.Client.post", return_value=_DummyResp()),
+    ):
+        res_skip = svc.analyze("사람 바꿔줘", skip_fast_path=True)
+        assert res_skip.analysis_source == "qwen_unified" and res_skip.crisis_flag == "clear_crisis"
+
+    # 6) 정상 비후보 제어 발화(ctrl.repeat / ctrl.end)는 기존 rule_fast 유지
+    assert svc.fast_path("다시 말해 주세요") is not None and svc.fast_path("다시 말해 주세요").intent == "ctrl.repeat"
+    assert svc.fast_path("수고하세요") is not None and svc.fast_path("수고하세요").intent == "ctrl.end"
+
+    # 7) LangGraph CounselGraph(AgentService):
+    #    (a) t3_candidate가 service_choices 조기 반환을 우회하지 않고 P4로 진입 + P4 타임아웃 시 안전 T3 + ack/rag 미호출
+    #    (b) t3_candidate_rule=R10 분노 턴에서도 ack/filler 미발행
+    settings = load_settings()
+
+    class _CountingRag:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def search_welfare(self, *_args, **_kwargs):
+            self.calls += 1
+            return []
+
+    class _CountingAck:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def respond(self, *_args, **_kwargs):
+            self.calls += 1
+            raise AssertionError("t3_candidate 턴에서는 ack_agent가 호출되면 안 됩니다.")
+
+    async def run_graph_t3_checks() -> None:
+        rag_c = _CountingRag()
+        ack_c = _CountingAck()
+
+        # (a) service_choices가 살아 있는 직후 턴에도 t3_candidate는 후보 선택 단락을 건너뛰고 P4로 전달
+        cs_choices = CallState(
+            turn_id=1,
+            last_missing_slots=["service_name"],
+            service_choices=ServiceChoices(turn_id=1, intent="ask.eligibility", names=["기초연금", "노인일자리"]),
+        )
+        err_svc = _ErrorIntent(httpx.ReadTimeout("p4 timeout"))
+        agent_err = AgentService(
+            settings,
+            repo=None,
+            rag_service=rag_c,
+            intent_service=err_svc,
+            ack_agent=ack_c,  # type: ignore[arg-type]
+        )
+        ev_err = _parse_sse([
+            ev async for ev in agent_err.ask("기초연금 말고 상담원 연결해 주세요", call_state=cs_choices)
+        ])
+        assert len(err_svc.calls) == 1 and err_svc.calls[0]["kwargs"].get("skip_fast_path") is True
+        assert rag_c.calls == 0 and ack_c.calls == 0
+        assert [t for t, _ in ev_err if t == "ack"] == []
+        done_err = [d for t, d in ev_err if t == "done"][-1]
+        assert "109" in done_err["answer"] and "129" in done_err["answer"]
+
+        # (b) R10 폭발 분노 + 간접 문맥 위기(P3 미탐) → t3_candidate로 P4 진입 → clear_crisis T1 승격, ack 미호출
+        cs_r10 = CallState()
+        r10_clear_stub = _StubIntentService(
+            lambda text, *_: IntentAnalysisResult(
+                cleaned_text=text,
+                intent="crisis_emergency",
+                sentiment="angry",
+                crisis_flag="clear_crisis",
+                crisis_rule="R1",
+                analysis_source="qwen_unified",
+            )
+        )
+        agent_r10 = AgentService(
+            settings,
+            repo=None,
+            rag_service=rag_c,
+            intent_service=r10_clear_stub,
+            ack_agent=ack_c,  # type: ignore[arg-type]
+        )
+        ev_r10 = _parse_sse([
+            ev async for ev in agent_r10.ask("야 이 XX 기계야 이제 다 정리하고 편히 가야지 사람 바꿔", call_state=cs_r10)
+        ])
+        assert len(r10_clear_stub.calls) == 1 and r10_clear_stub.calls[0]["kwargs"].get("skip_fast_path") is True
+        assert rag_c.calls == 0 and ack_c.calls == 0 and cs_r10.tier1_locked is True
+        assert [t for t, _ in ev_r10 if t == "ack"] == []
+
+    asyncio.run(run_graph_t3_checks())
+    print("  [PASS] P3->P4 safety t3_candidate gate (Option A, fast-path/service_choices/timeout)")
+
+
 def main() -> None:
     print("[1] Offline unit & SSE contract tests")
     test_rule_slots_and_multiturn_merge()
@@ -1432,6 +1736,7 @@ def main() -> None:
     test_dialog_context_and_intent_boundaries()
     test_phase1_slot_rules_and_negation_boundaries()
     test_phase2_disability_benefit_and_unknown_state()
+    test_safety_t3_candidate_gate()
 
     if "--live" in sys.argv:
         print("[2] Live Ollama SSE E2E tests")

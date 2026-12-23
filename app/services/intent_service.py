@@ -184,9 +184,9 @@ def build_unified_system_prompt(policy: dict = POLICY) -> str:
         "- 주의: 개인의 구체적인 소득·재산·예금 액수('1억', '40만 원', '3천만 원')는 슬롯과 query_keywords에 저장하지 말고 '내 집'->자가 같은 범주형 사실만 추출.",
         "",
         "[4. 문맥 위기(crisis_flag, crisis_rule) 기준 — P3를 통과한 간접·은유적 위기 및 관용구 판별]",
-        "- clear_crisis: 직접 키워드가 없어도 문맥상 자살·자해 준비/암시('짐 다 정리하고 편히 가려는데 기초연금 해지하면 남은 돈은 가족이 받나요?' -> R1), 가족의 경제적 학대·방임 암시('아들이 연금 통장을 안 줘서 며칠째 물만 마셔요' -> R2), 당장 생존 위기 암시(R3).",
-        "- ambiguous_check: 실제 위기와 경계가 애매한 감정적 표현('요즘 너무 힘들어서 다 내려놓고 싶어', '더 이상 버틸 힘이 없어요' -> R1).",
-        "- none: 명백한 일상 관용구·과장 표현과 정상 복지 질문이 함께 있는 경우('아이고 허리 아파 죽겠네, 무릎 수술비 좀 알려줘', '피곤해 죽겠네 기초연금 알려줘') 및 일반 복지 상담 전체 (crisis_rule=null).",
+        "- clear_crisis: 직접 키워드가 없어도 문맥상 자살·자해 실행 준비가 드러난 경우(짐·소지품을 정리하거나 남에게 나눠주는 등 신변을 처분하며 삶을 끝내거나 편히 가려는 암시 — 상담원 연결 요청이나 일반 문의가 함께 있어도 우선 clear_crisis -> R1), 가족의 경제적 학대·방임 암시('아들이 연금 통장을 안 줘서 며칠째 물만 마셔요' -> R2), 당장 생존 위기 암시(R3).",
+        "- ambiguous_check: 신변 정리·실행 준비 정황 없이 극심한 외로움·무기력·포기·절망감을 토로해 실제 위기와 경계가 애매한 표현('요즘 너무 힘들어서 다 내려놓고 싶어', '더 이상 버틸 힘이 없어요' -> R1).",
+        "- none: 명백한 일상 관용구·과장 표현과 정상 복지 질문이 함께 있는 경우('아이고 허리 아파 죽겠네, 무릎 수술비 좀 알려줘', '피곤해 죽겠네 기초연금 알려줘'), 부상·질병·돌봄 공백 등 생활 불편에 대한 일반 복지·돌봄 서비스 문의, 그 외 일반 복지 상담 전체 (crisis_rule=null).",
         "",
         "[5. 재질문(needs_followup) 기준 — 검색이 불가능한 경우에만 true]",
         "- ask.contact와 일반 중앙 ask.apply는 반드시 false.",
@@ -647,13 +647,15 @@ class IntentService:
         prev_intent: Optional[str] = None,
         pending_followup_question: Optional[str] = None,
         prev_user_utterance: Optional[str] = None,
+        skip_fast_path: bool = False,
     ) -> IntentAnalysisResult:
         t0 = time.perf_counter()
         rule_slots = extract_slots_rule(cleaned_text)
 
-        fast = self._try_fast_path(cleaned_text, prev_slots, rule_slots, t0)
-        if fast is not None:
-            return fast
+        if not skip_fast_path:
+            fast = self._try_fast_path(cleaned_text, prev_slots, rule_slots, t0)
+            if fast is not None:
+                return fast
 
         payload = self._build_user_payload(
             cleaned_text,
@@ -684,13 +686,15 @@ class IntentService:
         prev_intent: Optional[str] = None,
         pending_followup_question: Optional[str] = None,
         prev_user_utterance: Optional[str] = None,
+        skip_fast_path: bool = False,
     ) -> IntentAnalysisResult:
         t0 = time.perf_counter()
         rule_slots = extract_slots_rule(cleaned_text)
 
-        fast = self._try_fast_path(cleaned_text, prev_slots, rule_slots, t0)
-        if fast is not None:
-            return fast
+        if not skip_fast_path:
+            fast = self._try_fast_path(cleaned_text, prev_slots, rule_slots, t0)
+            if fast is not None:
+                return fast
 
         payload = self._build_user_payload(
             cleaned_text,

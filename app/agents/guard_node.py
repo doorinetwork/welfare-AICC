@@ -20,6 +20,7 @@ from app.services.intent_service import IntentService
 from app.services.pipeline_router import (
     UNKNOWN_REPLY_RE,
     _run_safety_gate,
+    detect_t3_candidate_rule,
     infer_missing_slots_from_question,
 )
 
@@ -93,12 +94,16 @@ def make_guard_node(intent_service: IntentService):
                 call_state.mark_slots_unknown(asked_slots)
                 call_state.last_missing_slots = []
 
+        t3_rule = detect_t3_candidate_rule(cleaned_text, call_state, intent_service.policy)
         return {
             "cleaned_text": cleaned_text,
             "pii_masked": pii_masked,
             "pii_notice": pii_notice,
             "slots_before": slots_before,
             "was_safety_check": was_safety_check,
+            "t3_candidate": t3_rule is not None,
+            "t3_candidate_rule": t3_rule,
+            "p4_error": False,
             "blocked": False,
         }
 

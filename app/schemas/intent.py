@@ -279,6 +279,7 @@ class RouteDecision(BaseModel):
     should_call_agent: bool
     escalate_to_human: bool = False
     safety_status: Literal["safe", "safety_check", "tier1_lock"] = "safe"
+    crisis_suspect_flag: bool = False
     escalation_tier: Optional[Literal["tier1", "tier2", "tier3"]] = None
     escalation_rule: Optional[EscalationRuleType] = None
     pii_notice: Optional[str] = None

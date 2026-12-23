@@ -12,6 +12,8 @@ import logging
 import re
 from typing import Optional
 
+import httpx
+
 from app.guardrails.input_guard import (
     SAFETY_CHECK_MSG,
     assess_safety,
@@ -183,12 +185,43 @@ def _build_gate_decision(
     )
 
 
+CRISIS_SUSPECT_T3_MSG = (
+    "많이 힘드실 것 같아 걱정이 됩니다. 바로 전문 상담원에게 우선 연결해 드리겠습니다. "
+    "도움이 급하시면 자살예방상담전화 109나 보건복지상담센터 129로도 바로 연락하실 수 있습니다. 번호는 109, 129입니다."
+)
+P4_ERROR_T3_MSG = (
+    "확인이 잠시 지연되고 있어 바로 전문 상담원에게 우선 연결해 드리겠습니다. "
+    "도움이 급하시면 자살예방상담전화 109나 보건복지상담센터 129로 바로 연락해 주세요. 번호는 109, 129입니다."
+)
+
+
+# v2.6 P3: 상담원 연결 요청·폭발 분노·누적 분노는 즉시 단락하지 않고 t3_candidate로 P4 문맥 위기 판정에 넘김
+def detect_t3_candidate_rule(
+    cleaned_text: str,
+    state: CallState,
+    policy: Optional[dict] = None,
+) -> Optional[EscalationRule]:
+    cfg = policy or load_intent_policy()
+    thresholds = cfg.get("escalation_rules", {}).get("thresholds", {})
+    anger_limit = int(thresholds.get("anger_repeat_limit", 2))
+    if is_explosive_anger(cleaned_text):
+        return "R10"
+    if is_direct_agent_request(cleaned_text):
+        return "R9"
+    if state.anger_count >= anger_limit:
+        return "R10"
+    return None
+
+
 # 3-Tier 10규칙과 발화 분석 결과를 바탕으로 다음 처리 경로 결정
 def decide_route(
     analysis: IntentAnalysisResult,
     *,
     policy: Optional[dict] = None,
     call_state: Optional[CallState] = None,
+    t3_candidate: bool = False,
+    t3_candidate_rule: Optional[EscalationRule] = None,
+    p4_error: bool = False,
 ) -> RouteDecision:
     cfg = policy or load_intent_policy()
     routing_cfg = cfg["routing_policy"]
@@ -253,7 +286,72 @@ def decide_route(
             analysis=analysis,
         )
 
+    # 1-0. t3_candidate 턴에서 P4 타임아웃/HTTP 오류 발생 시 일반 T3 대체 금지 → 위기 의심 최우선 연결
+    if t3_candidate and p4_error:
+        err_rule: EscalationRule = t3_candidate_rule or "R9"
+        summary = None
+        if call_state is not None:
+            if err_rule == "R10":
+                call_state.anger_count += 1
+            call_state.last_escalation_tier = "tier3"
+            call_state.last_escalation_rule = err_rule
+            summary = call_state.build_handoff_summary(
+                analysis.cleaned_text,
+                tier="tier3",
+                rule=err_rule,
+                intent=analysis.intent,
+                crisis_suspect_flag=True,
+                suspect_tag="[위기 판정 미완료/의심]",
+            )
+        return RouteDecision(
+            action="escalate_human",
+            route="handoff_t3",
+            exit_code="E4",
+            should_call_agent=False,
+            escalate_to_human=True,
+            crisis_suspect_flag=True,
+            escalation_tier="tier3",
+            escalation_rule=err_rule,
+            handoff_summary=summary,
+            direct_response=P4_ERROR_T3_MSG,
+            analysis=analysis,
+        )
+
     if analysis.crisis_flag == "ambiguous_check":
+        if t3_candidate or analysis.intent == "ctrl.agent":
+            # 24시간 상시 응대(옵션 A): 애매 위기 + 상담원 요청/분노 → 최우선 T3 연결 + crisis_suspect_flag + 109/129 병기
+            ambig_rule: EscalationRule = (
+                "R10"
+                if (t3_candidate_rule == "R10" or (t3_candidate_rule is None and analysis.sentiment == "angry"))
+                else (t3_candidate_rule or "R9")
+            )
+            summary = None
+            if call_state is not None:
+                if ambig_rule == "R10":
+                    call_state.anger_count += 1
+                call_state.last_escalation_tier = "tier3"
+                call_state.last_escalation_rule = ambig_rule
+                summary = call_state.build_handoff_summary(
+                    analysis.cleaned_text,
+                    tier="tier3",
+                    rule=ambig_rule,
+                    intent=analysis.intent,
+                    crisis_suspect_flag=True,
+                    suspect_tag="[위기 의심]",
+                )
+            return RouteDecision(
+                action="escalate_human",
+                route="handoff_t3",
+                exit_code="E4",
+                should_call_agent=False,
+                escalate_to_human=True,
+                crisis_suspect_flag=True,
+                escalation_tier="tier3",
+                escalation_rule=ambig_rule,
+                handoff_summary=summary,
+                direct_response=CRISIS_SUSPECT_T3_MSG,
+                analysis=analysis,
+            )
         norm_check = normalize_rule_code(analysis.crisis_rule)
         check_rule = norm_check if norm_check in ("R1", "R2", "R3") else "R1"
         if call_state is not None:
@@ -270,14 +368,29 @@ def decide_route(
             analysis=analysis,
         )
 
-    # 2. 2순위(상태·요청): 직접 상담원 요청(ctrl.agent) 및 분노(R10: 폭발 1회 즉시 / 상황 불만 1회 공감 계속·2회 이관)
-    if analysis.intent == "ctrl.agent":
+    # 2. 2순위(상태·요청): t3_candidate 비위기 확정 / 직접 상담원 요청(ctrl.agent) / 분노(R10)
+    anger_limit = int(thresholds.get("anger_repeat_limit", 2))
+    if t3_candidate:
+        cand_rule: EscalationRule = (
+            "R10"
+            if (
+                t3_candidate_rule == "R10"
+                or (
+                    call_state is not None
+                    and analysis.sentiment in ("angry", "frustrated")
+                    and call_state.anger_count + 1 >= anger_limit
+                )
+            )
+            else (t3_candidate_rule or "R9")
+        )
         summary = None
         if call_state is not None:
+            if cand_rule == "R10":
+                call_state.anger_count += 1
             call_state.last_escalation_tier = "tier3"
-            call_state.last_escalation_rule = "R9"
+            call_state.last_escalation_rule = cand_rule
             summary = call_state.build_handoff_summary(
-                analysis.cleaned_text, tier="tier3", rule="R9", intent=analysis.intent
+                analysis.cleaned_text, tier="tier3", rule=cand_rule, intent=analysis.intent
             )
         return RouteDecision(
             action="escalate_human",
@@ -286,13 +399,47 @@ def decide_route(
             should_call_agent=False,
             escalate_to_human=True,
             escalation_tier="tier3",
-            escalation_rule="R9",
+            escalation_rule=cand_rule,
             handoff_summary=summary,
-            direct_response=_rule_message(cfg, "R9"),
+            direct_response=_rule_message(cfg, cand_rule),
             analysis=analysis,
         )
 
-    anger_limit = int(thresholds.get("anger_repeat_limit", 2))
+    if analysis.intent == "ctrl.agent":
+        agent_rule: EscalationRule = (
+            "R10"
+            if (
+                analysis.sentiment == "angry"
+                or (
+                    call_state is not None
+                    and analysis.sentiment == "frustrated"
+                    and call_state.anger_count + 1 >= anger_limit
+                )
+            )
+            else "R9"
+        )
+        summary = None
+        if call_state is not None:
+            if agent_rule == "R10":
+                call_state.anger_count += 1
+            call_state.last_escalation_tier = "tier3"
+            call_state.last_escalation_rule = agent_rule
+            summary = call_state.build_handoff_summary(
+                analysis.cleaned_text, tier="tier3", rule=agent_rule, intent=analysis.intent
+            )
+        return RouteDecision(
+            action="escalate_human",
+            route="handoff_t3",
+            exit_code="E4",
+            should_call_agent=False,
+            escalate_to_human=True,
+            escalation_tier="tier3",
+            escalation_rule=agent_rule,
+            handoff_summary=summary,
+            direct_response=_rule_message(cfg, agent_rule),
+            analysis=analysis,
+        )
+
     r10_triggered = False
     empathy_opening_hint: Optional[str] = None
     clarify_annoyance = False
@@ -631,41 +778,9 @@ def _run_safety_gate(
     # 4) P2 보안 공격·유해 요청 검사 (위반 시 GuardrailError 발생)
     check_security_only(cleaned_text)
 
-    # 5) P3 2순위: STT 연속 3회 실패(R9) → 폭발적 분노·책임자 요구(R10) → 명시적 상담원 요청(ctrl.agent)
+    # 5) P3 2순위: STT 연속 3회 실패(R9, 발화 부재)만 P3 즉시 단락
+    #    명시적 상담원 요청·폭발 분노·누적 분노는 t3_candidate로 P4 문맥 위기 판정을 거친 뒤 결정 (v2.6 PRI1)
     if state.stt_fail_count >= int(thresholds.get("stt_fail_limit", 3)):
-        return cleaned_text, pii_masked, pii_notice, _build_gate_decision(
-            state=state,
-            cleaned_text=cleaned_text,
-            action="escalate_human",
-            intent="ctrl.agent",
-            sentiment="neutral",
-            direct_response=_rule_message(policy, "R9"),
-            slots_before=slots_before,
-            pii_masked=pii_masked,
-            pii_notice=pii_notice,
-            request_id=request_id,
-            escalation_tier="tier3",
-            escalation_rule="R9",
-        )
-
-    if is_explosive_anger(cleaned_text):
-        state.anger_count += 1
-        return cleaned_text, pii_masked, pii_notice, _build_gate_decision(
-            state=state,
-            cleaned_text=cleaned_text,
-            action="escalate_human",
-            intent="ctrl.agent",
-            sentiment="angry",
-            direct_response=_rule_message(policy, "R10"),
-            slots_before=slots_before,
-            pii_masked=pii_masked,
-            pii_notice=pii_notice,
-            request_id=request_id,
-            escalation_tier="tier3",
-            escalation_rule="R10",
-        )
-
-    if is_direct_agent_request(cleaned_text):
         return cleaned_text, pii_masked, pii_notice, _build_gate_decision(
             state=state,
             cleaned_text=cleaned_text,
@@ -739,6 +854,7 @@ def _commit_turn_state(
         request_id=request_id or "",
         safety_status=decision.safety_status,
         safety_reason=state.tier1_reason if decision.safety_status == "tier1_lock" else None,
+        crisis_suspect_flag=decision.crisis_suspect_flag,
         escalation_tier=decision.escalation_tier,
         escalation_rule=decision.escalation_rule,
         pii_masked=pii_masked,
@@ -808,14 +924,37 @@ def process_user_turn(
         )
         if pending_q:
             ctx_kwargs["pending_followup_question"] = pending_q
-    analysis = service.analyze(
-        cleaned_text,
-        prev_slots=effective_prev,
-        slot_states=state.slot_states,
-        clarify_count=state.clarify_count,
-        **ctx_kwargs,
+    t3_rule = detect_t3_candidate_rule(cleaned_text, state, service.policy)
+    t3_candidate = t3_rule is not None
+    if t3_candidate:
+        ctx_kwargs["skip_fast_path"] = True
+    p4_error = False
+    try:
+        analysis = service.analyze(
+            cleaned_text,
+            prev_slots=effective_prev,
+            slot_states=state.slot_states,
+            clarify_count=state.clarify_count,
+            **ctx_kwargs,
+        )
+    except (httpx.TimeoutException, httpx.HTTPError):
+        if not t3_candidate:
+            raise
+        p4_error = True
+        analysis = IntentAnalysisResult(
+            cleaned_text=cleaned_text,
+            intent="ctrl.agent",
+            sentiment="angry" if t3_rule == "R10" else "neutral",
+            analysis_source="safety_guard",
+        )
+    decision = decide_route(
+        analysis,
+        policy=service.policy,
+        call_state=state,
+        t3_candidate=t3_candidate,
+        t3_candidate_rule=t3_rule,
+        p4_error=p4_error,
     )
-    decision = decide_route(analysis, policy=service.policy, call_state=state)
     return _commit_turn_state(
         state,
         decision,
@@ -870,14 +1009,37 @@ async def aprocess_user_turn(
         )
         if pending_q:
             ctx_kwargs["pending_followup_question"] = pending_q
-    analysis = await service.aanalyze(
-        cleaned_text,
-        prev_slots=effective_prev,
-        slot_states=state.slot_states,
-        clarify_count=state.clarify_count,
-        **ctx_kwargs,
+    t3_rule = detect_t3_candidate_rule(cleaned_text, state, service.policy)
+    t3_candidate = t3_rule is not None
+    if t3_candidate:
+        ctx_kwargs["skip_fast_path"] = True
+    p4_error = False
+    try:
+        analysis = await service.aanalyze(
+            cleaned_text,
+            prev_slots=effective_prev,
+            slot_states=state.slot_states,
+            clarify_count=state.clarify_count,
+            **ctx_kwargs,
+        )
+    except (httpx.TimeoutException, httpx.HTTPError):
+        if not t3_candidate:
+            raise
+        p4_error = True
+        analysis = IntentAnalysisResult(
+            cleaned_text=cleaned_text,
+            intent="ctrl.agent",
+            sentiment="angry" if t3_rule == "R10" else "neutral",
+            analysis_source="safety_guard",
+        )
+    decision = decide_route(
+        analysis,
+        policy=service.policy,
+        call_state=state,
+        t3_candidate=t3_candidate,
+        t3_candidate_rule=t3_rule,
+        p4_error=p4_error,
     )
-    decision = decide_route(analysis, policy=service.policy, call_state=state)
     return _commit_turn_state(
         state,
         decision,
