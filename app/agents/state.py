@@ -23,6 +23,7 @@ class CounselState(TypedDict, total=False):
     slots_before: dict[str, Any]
     blocked: bool
     early_decision: RouteDecision | None
+    was_safety_check: bool
 
     # P4 발화 분석 · P5 라우팅 결과
     analysis: IntentAnalysisResult | None
