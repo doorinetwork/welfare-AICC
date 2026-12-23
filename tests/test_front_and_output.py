@@ -1368,6 +1368,55 @@ def test_phase1_slot_rules_and_negation_boundaries() -> None:
     print("  [PASS] Phase 1 deterministic slot rules & negation/topic-switch boundaries")
 
 
+def test_phase2_disability_benefit_and_unknown_state() -> None:
+    svc = IntentService()
+
+    # 1) disability_reg 3단 구분 (등록/보유 진술 vs 미등록 진술 vs 단순 장애인 제도 문의) + household_type 분리
+    s_reg = extract_slots_rule("등록 장애인 어르신이 보청기가 필요해요")
+    assert s_reg.disability_reg == "있음" and "장애인" not in s_reg.household_type
+    s_sev = extract_slots_rule("중증장애가 있어서 장애인연금을 계속 타고 있었어요")
+    assert s_sev.disability_reg == "있음" and "장애인" not in s_sev.household_type
+    s_mild = extract_slots_rule("경증 장애 등록이 돼 있는데 매달 나오는 수당이 있나요?")
+    assert s_mild.disability_reg == "있음" and "장애인" not in s_mild.household_type
+    assert extract_slots_rule("아직 장애 등록은 안 했어요").disability_reg == "없음"
+    assert extract_slots_rule("장애인연금 자격 기준이 어떻게 되나요?").disability_reg is None
+
+    # 하류 기능 보존: build_standalone_query & _has_enough_slots
+    q_dis = build_standalone_query("보조기기 문의처 알려줘", "ask.contact", WelfareSlots(disability_reg="있음"))
+    assert q_dis and "장애인" in q_dis
+    assert svc._has_enough_slots("ask.explore", WelfareSlots(disability_reg="있음"), "지원 뭐 있나요?") is True
+
+    # 2) benefit_status 조건부 보존 (명시적 수급 진술·명시적 의료급여 부정 한정, 제도 문의·단독 건강보험 오탐 차단)
+    assert extract_slots_rule("내가 생계급여 받고 있는데 휴대폰 요금 감면 얼마예요?").benefit_status == "생계"
+    assert extract_slots_rule("내가 생계급여를 받고 있는데 일자리 지원이 있나요?").benefit_status == "생계"
+    assert extract_slots_rule("어머니가 의료급여는 아니고 일반 건강보험인데 임플란트 본인부담이 얼마예요?").benefit_status == "없음"
+    assert extract_slots_rule("생계급여 소득 기준이 어떻게 되나요?").benefit_status is None
+    assert extract_slots_rule("일반 건강보험 가입자인데 기초연금 얼마예요?").benefit_status is None
+    assert extract_slots_rule("의료급여 1종이면 받을 수 있나요?").benefit_status is None
+
+    # 3) unknown 상태 추론 (last_missing_slots 미주입 시에도 직전 되묻기 질문으로 모름 슬롯 확정, safety_check 제외)
+    cs_unk = CallState(
+        slots=WelfareSlots(utility_type="통신"),
+        last_assistant_reply="휴대폰 요금 감면은 받고 계신 지원에 따라 달라요. 혹시 기초생활수급, 차상위계층, 기초연금 중 해당하시는 게 있으세요?",
+    )
+    stub_amt = _StubIntentService(
+        lambda text, prev, *_: IntentAnalysisResult(
+            cleaned_text=text, intent="ask.amount", sentiment="neutral", slots=prev or WelfareSlots()
+        )
+    )
+    process_user_turn("아이고 내가 뭘 받는지 그런 거 잘 몰라유.", call_state=cs_unk, intent_service=stub_amt)
+    assert cs_unk.slot_states.get("benefit_status") == "unknown"
+
+    cs_sc = CallState(
+        pending_safety_check=True,
+        pending_safety_rule="R1",
+        last_assistant_reply="혹시 지금 스스로를 해치거나 위급한 상황이신가요?",
+    )
+    process_user_turn("아뇨 그런 뜻 아니고 잘 모르겠어요", call_state=cs_sc, intent_service=stub_amt)
+    assert cs_sc.slot_states.get("benefit_status") != "unknown"
+    print("  [PASS] Phase 2 disability_reg, conditional benefit_status & unknown state tracking")
+
+
 def main() -> None:
     print("[1] Offline unit & SSE contract tests")
     test_rule_slots_and_multiturn_merge()
@@ -1382,6 +1431,7 @@ def main() -> None:
     test_v23_langgraph_agents_and_json_policies()
     test_dialog_context_and_intent_boundaries()
     test_phase1_slot_rules_and_negation_boundaries()
+    test_phase2_disability_benefit_and_unknown_state()
 
     if "--live" in sys.argv:
         print("[2] Live Ollama SSE E2E tests")
