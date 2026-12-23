@@ -1721,6 +1721,114 @@ def test_safety_t3_candidate_gate() -> None:
     print("  [PASS] P3->P4 safety t3_candidate gate (Option A, fast-path/service_choices/timeout)")
 
 
+def test_p5_layer1_deterministic_fixes() -> None:
+    from app.rag.keywords import KeywordFocus
+    from app.rag.queries import resolve_program
+
+    svc = IntentService()
+
+    # 1) 제도명 추출: 필요 품목 배경('보청기가 필요하신데')보다 주 문의('장애인보조기기') 우선 + M5 다중 순서 보존
+    s_assist = extract_slots_rule(
+        "제가 맡고 있는 등록 장애인 어르신이 보청기가 필요하신데, 장애인보조기기 지원은 어디에 문의하면 되나요?"
+    )
+    assert s_assist.service_name == "장애인보조기기" and s_assist.disability_reg == "있음"
+    assert extract_all_services_rule("기초연금이랑 에너지바우처 알려줘") == ["기초연금", "에너지바우처"]
+
+    # 현재 수급 배경절("~받고 있는데")과 별도 요금 문의 분리 vs 수급 제도와 문의 제도가 동일할 때 보존
+    s_util = extract_slots_rule("내가 생계급여 받고 있는데, 핸드폰 요금 한 달에 제일 많으면 얼마까지 깎아 주나유?")
+    assert s_util.benefit_status == "생계" and s_util.utility_type == "통신" and s_util.service_name is None
+    s_same = extract_slots_rule("내가 생계급여 받고 있는데 생계급여가 얼마 오르나요?")
+    assert s_same.benefit_status == "생계" and s_same.service_name == "생계급여"
+    s_same2 = extract_slots_rule("내가 생계급여 받고 있는데 언제 들어와요?")
+    assert s_same2.benefit_status == "생계" and s_same2.service_name == "생계급여"
+
+    # ask.contact는 local_only 제도라도 필수 슬롯 0개 원칙 준수
+    missing_contact, _ = svc._evaluate_pair_requirements(
+        "ask.contact", WelfareSlots(service_name="보청기"), "보청기 지원은 어디에 문의하나요?", None, 0
+    )
+    assert missing_contact == []
+
+    # 2) utility_type <-> 요금감면 조건부 연동 (수급 확정·모름 확정 시 진행, 미확인 시 benefit_status 질문, 비감면 제외)
+    m_util_known, _ = svc._evaluate_pair_requirements(
+        "ask.amount",
+        WelfareSlots(utility_type="통신", benefit_status="생계"),
+        "핸드폰 요금 한 달에 얼마까지 깎아 주나요?",
+        None,
+        0,
+    )
+    assert m_util_known == []
+    m_util_unk, _ = svc._evaluate_pair_requirements(
+        "ask.amount",
+        WelfareSlots(utility_type="통신"),
+        "아이고 내가 뭘 받는지 그런 거 잘 몰라유.",
+        {"utility_type": "explicit", "benefit_status": "unknown"},
+        1,
+    )
+    assert m_util_unk == []
+    m_util_need, _ = svc._evaluate_pair_requirements(
+        "ask.amount",
+        WelfareSlots(utility_type="통신"),
+        "핸드폰 요금 깎아 주는 게 있다던디, 한 달에 얼마나 깎아 줘유?",
+        None,
+        0,
+    )
+    assert m_util_need == ["benefit_status"]
+    assert svc._is_utility_discount_query("ask.amount", WelfareSlots(utility_type="전기"), "전기장판 고장났어요") is False
+
+    # 3) 기초연금 지급일 문의는 household_type 생략, 일반 금액 문의는 household_type 유지
+    m_payday, _ = svc._evaluate_pair_requirements(
+        "ask.amount", WelfareSlots(service_name="기초연금"), "기초연금 매달 언제 들어와?", None, 0
+    )
+    assert m_payday == []
+    m_amt, _ = svc._evaluate_pair_requirements(
+        "ask.amount", WelfareSlots(service_name="기초연금"), "기초연금 한 달에 얼마 나오나요?", None, 0
+    )
+    assert m_amt == ["household_type"]
+
+    # 4) 단일턴 문장 내 '그거' 자가지시 해소 vs 진짜 미해소/모호 참조 유지
+    assert resolve_program(
+        "목포 사는디 노인들 목욕하고 머리 깎으라고 표 준다던디 그거 일 년에 얼마 나와요?", None, []
+    ) == (None, "current_topic")
+    assert resolve_program("그거 얼마예요?", None, []) == (None, "unresolved")
+    assert resolve_program(
+        "그거 신청은 어디서 해요?", None, [("user", "기초연금과 에너지바우처 알려줘")]
+    ) == (None, "ambiguous")
+
+    # 5) '말고' 배제 범위를 직전 절로 한정해 앞선 사용자 배경 조건(장애·수급자·생계) 보존
+    q_malgo = "내가 중증은 아니고 경증 장애 등록이 돼 있는데, 수급자면 장애인연금 말고 매달 나오는 수당이 있나요?"
+    f_malgo = KeywordFocus.from_analysis(
+        IntentAnalysisResult(cleaned_text=q_malgo, intent="ask.amount", sentiment="neutral")
+    )
+    assert "장애" not in f_malgo.excluded and "수급자" not in f_malgo.excluded and "경증" not in f_malgo.excluded
+    assert "연금" in f_malgo.excluded
+
+    # 6) 설계 Y: 구체 도메인 단서 보유 시 service_name 미확정 상태로 P7 검색 허용, 5종 모호성 가드는 clarify 유지
+    for concrete_intent, concrete_q in (
+        ("ask.amount", "어머니 치매 진단검사비랑 감별검사비가 각각 얼마까지 지원되나요?"),
+        ("ask.eligibility", "동두천에서 어르신 병원 안심동행 서비스가 운영되고 있나요?"),
+        ("ask.eligibility", "도배나 단열 같은 집수리 도와주는 사업이 있나요?"),
+        ("ask.eligibility", "요실금 때문에 치료받고 영수증을 받아 뒀어요."),
+    ):
+        slots_c = extract_slots_rule(concrete_q).model_copy(update={"service_name": None})
+        m_c, _ = svc._evaluate_pair_requirements(concrete_intent, slots_c, concrete_q, None, 0)
+        assert m_c == [], (concrete_q, m_c)
+        assert svc._has_enough_slots(concrete_intent, slots_c, concrete_q) is True
+
+    # 5종 모호성 가드 보존: 부위 미상 수술비, 복수/부정 시술, 일반 연금, 수급 미확인 요금감면, 무단서 탐색
+    for vague_intent, vague_q, expected_missing in (
+        ("ask.eligibility", "내가 수술을 해야 한다는데, 나라에서 수술비 보태 주는 게 있다면서요?", ["service_name"]),
+        ("ask.eligibility", "무릎과 눈 수술 지원을 알고 싶어요", ["service_name"]),
+        ("ask.eligibility", "무릎 수술은 안 했어요", ["service_name"]),
+        ("ask.eligibility", "이번에 내가 1960년생인데 연금 같은 거 받을 수 있어?", ["service_name"]),
+        ("ask.amount", "핸드폰 요금 깎아 주는 게 있다던디, 한 달에 얼마나 깎아 줘유?", ["benefit_status"]),
+    ):
+        slots_v = extract_slots_rule(vague_q).model_copy(update={"service_name": None})
+        m_v, _ = svc._evaluate_pair_requirements(vague_intent, slots_v, vague_q, None, 0)
+        assert m_v == expected_missing, (vague_q, m_v, expected_missing)
+    assert svc._has_enough_slots("ask.explore", WelfareSlots(), "나라에서 달마다 주는 돈 있어?") is False
+    print("  [PASS] Step 2 Layer 1 + Design Y P5/context/keyword fixes")
+
+
 def main() -> None:
     print("[1] Offline unit & SSE contract tests")
     test_rule_slots_and_multiturn_merge()
@@ -1737,6 +1845,7 @@ def main() -> None:
     test_phase1_slot_rules_and_negation_boundaries()
     test_phase2_disability_benefit_and_unknown_state()
     test_safety_t3_candidate_gate()
+    test_p5_layer1_deterministic_fixes()
 
     if "--live" in sys.argv:
         print("[2] Live Ollama SSE E2E tests")
