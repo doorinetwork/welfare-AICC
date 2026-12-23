@@ -110,6 +110,7 @@ class TurnTrace(BaseModel):
     request_id: str = ""
     safety_status: SafetyStatus = "safe"
     safety_reason: Optional[str] = None
+    crisis_suspect_flag: bool = False
     escalation_tier: Optional[EscalationTier] = None
     escalation_rule: Optional[EscalationRule] = None
     pii_masked: bool = False
@@ -339,6 +340,8 @@ class CallState(BaseModel):
         tier: str,
         rule: str,
         intent: Optional[str] = None,
+        crisis_suspect_flag: bool = False,
+        suspect_tag: Optional[str] = None,
     ) -> str:
         d = self.slots.model_dump()
         profile_parts = []
@@ -367,8 +370,9 @@ class CallState(BaseModel):
         told = ", ".join(self.already_told) if self.already_told else "없음"
         snippet = trigger_utterance.strip()[:80]
 
+        flag_suffix = f" · {suspect_tag or '[위기 의심]'}" if crisis_suspect_flag else ""
         lines = [
-            f"1. [통화 {self.call_id[:8]}] 등급={tier}({rule}) · 턴={self.turn_id} · 통화자={caller} · 대상자={profile_text}",
+            f"1. [통화 {self.call_id[:8]}] 등급={tier}({rule}){flag_suffix} · 턴={self.turn_id} · 통화자={caller} · 대상자={profile_text}",
             f"2. 문의 및 유발 발화: {intent or '-'}/{topic} · 대기열={pending} · 발화=\"{snippet}\"",
             f"3. 이미 안내한 내용: {told}",
             f"4. 감정·상태·특이사항: 분노={self.anger_count} · 이해실패={self.misunderstand_count} · STT실패={self.stt_fail_count} · Tier1잠금={self.tier1_locked}",
