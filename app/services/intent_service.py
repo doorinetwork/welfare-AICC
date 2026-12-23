@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Optional, Protocol
 
 import httpx
 from app.rag.debug import record_payload
+from app.rag.keywords import BROAD, content_words, surgery_sites
 
 from app.core.settings import (
     DEFAULT_LLM_MODEL,
@@ -25,6 +26,7 @@ from app.core.settings import (
 from app.guardrails.output_guard import FORBIDDEN_SLOT_REQUEST
 from app.schemas.call_state import normalize_slot_key
 from app.schemas.intent import (
+    EXPLICIT_BENEFIT_PATTERNS,
     HOUSING_GENERIC_COMPARE_RE,
     INFO_INTENTS,
     MEDICAL_SEARCH_TERMS,
@@ -53,6 +55,20 @@ if TYPE_CHECKING:
 
 LOCAL_REGION_REQUIRED_RE = re.compile(r"(?:지자체|우리\s*동네|시청|구청|군청|도청|지역별)")
 GENERIC_PENSION_RE = re.compile(r"(?<!\w)연금(?:은|이|을|도|만|처럼|같은)?(?!\w)")
+PAYMENT_SCHEDULE_RE = re.compile(
+    r"(?:언제\s*(?:들어|나와|나오|지급|받)|지급\s*(?:일|날짜|시기)|입금\s*(?:일|날짜))"
+)
+UTILITY_DISCOUNT_CONTEXT_RE = re.compile(
+    r"(?:요금|감면|할인|깎|부담|면제|지원|혜택|얼마|신청|대상|기준|자격)"
+)
+WELFARE_DISCOUNT_UTILITIES = frozenset({"전기", "가스", "수도", "통신", "TV"})
+_TOPIC_NOISE_WORDS = frozenset({
+    "아버지", "어머니", "엄니", "엄마", "아빠", "할머니", "할아버지", "부모", "부모님",
+    "어르신", "노인", "본인", "자신", "나이", "연세", "올해", "내년", "매달", "매월",
+    "일년", "한달", "며칠", "평생", "그대로", "궁금", "운영", "여부", "방법", "신청",
+    "지원", "급여", "돈", "사람", "거시기", "저기", "아이고", "그냥", "혹시", "진짜",
+    "얼마", "얼매나", "어디", "언제", "어떻게", "무엇", "뭐", "어떤",
+})
 
 # 명확한 제어 인텐트는 LLM 호출 없이 즉시 판별하는 초고속 보조 패턴
 DIRECT_HANDOFF_RE = re.compile(
@@ -354,8 +370,41 @@ class IntentService:
             )
         return None
 
+    def _is_utility_discount_query(
+        self,
+        intent: str,
+        slots: WelfareSlots,
+        cleaned_text: str,
+        slot_states: Optional[dict[str, str]] = None,
+    ) -> bool:
+        if slots.service_name or slots.utility_type not in WELFARE_DISCOUNT_UTILITIES:
+            return False
+        if intent not in ("ask.amount", "ask.eligibility"):
+            return False
+        states = slot_states or {}
+        if states.get("utility_type") in ("explicit", "inferred"):
+            return True
+        return bool(UTILITY_DISCOUNT_CONTEXT_RE.search(cleaned_text))
+
+    def _has_concrete_search_topic(self, cleaned_text: str, slots: WelfareSlots) -> bool:
+        """구체적 도메인 검색 단서가 있는지 판별 (5종 기존 모호성 가드는 clarify 유지)."""
+        sites = surgery_sites(cleaned_text)
+        if sites is not None and (not sites or len(sites) > 1):
+            return False
+        words = content_words(cleaned_text)
+        specific = [w for w in words if w not in BROAD and w not in _TOPIC_NOISE_WORDS]
+        if GENERIC_PENSION_RE.search(cleaned_text) and extract_search_topic_keywords(cleaned_text) == ["연금"]:
+            return bool(specific)
+        return bool(specific)
+
     # 재질문 루프를 막기 위해 검색에 충분한 최소 조건이 채워졌는지 판별
-    def _has_enough_slots(self, intent: str, slots: WelfareSlots, cleaned_text: str) -> bool:
+    def _has_enough_slots(
+        self,
+        intent: str,
+        slots: WelfareSlots,
+        cleaned_text: str,
+        slot_states: Optional[dict[str, str]] = None,
+    ) -> bool:
         if intent == "ask.contact":
             return True
         has_region = bool(slots.region_sido or slots.region_sigungu)
@@ -363,6 +412,11 @@ class IntentService:
         if LOCAL_REGION_REQUIRED_RE.search(cleaned_text) and not has_region:
             return False
         if slots.service_name:
+            return True
+        if self._is_utility_discount_query(intent, slots, cleaned_text, slot_states):
+            states = slot_states or {}
+            return bool(slots.benefit_status or states.get("benefit_status") in ("explicit", "inferred", "unknown"))
+        if intent in ("ask.eligibility", "ask.amount") and self._has_concrete_search_topic(cleaned_text, slots):
             return True
         if intent == "ask.apply":
             return True
@@ -424,13 +478,22 @@ class IntentService:
 
         required: list[str] = list(pair_cfg.get("required", []))
         svc = slots.service_name
+        overrides = pair_cfg.get("overrides", {})
         if svc:
-            overrides = pair_cfg.get("overrides", {})
             if svc in overrides:
-                required.extend(overrides[svc])
-            # 지자체 전용 사업은 모든 정보 인텐트에서 지역 필수, 중앙+지자체 공존 사업은 지역 생략 허용
-            if svc in local_only:
+                svc_reqs = list(overrides[svc])
+                if svc == "기초연금" and PAYMENT_SCHEDULE_RE.search(cleaned_text):
+                    svc_reqs = [r for r in svc_reqs if r != "household_type"]
+                required.extend(svc_reqs)
+            # 지자체 전용 사업은 정보 인텐트에서 지역 필수 (단, ask.contact는 필수 슬롯 0개 원칙 준수)
+            if svc in local_only and intent != "ask.contact":
                 required.append("region")
+        elif self._is_utility_discount_query(intent, slots, cleaned_text, slot_states):
+            required = [r for r in required if r != "service_name"]
+            if "요금감면" in overrides:
+                required.extend(overrides["요금감면"])
+        elif intent in ("ask.eligibility", "ask.amount") and self._has_concrete_search_topic(cleaned_text, slots):
+            required = [r for r in required if r != "service_name"]
         if (
             intent != "ask.contact"
             and LOCAL_REGION_REQUIRED_RE.search(cleaned_text)
@@ -498,6 +561,14 @@ class IntentService:
         if not rule_slots.service_name and (
             (topic_changed and parsed.slots.service_name == prev_service)
             or set(MEDICAL_SEARCH_TERMS).intersection(rule_slots.query_keywords)
+        ):
+            parsed.slots.service_name = None
+        # 현재 수급 배경절("~받고 있는데")의 급여명이 별도 요금 항목 문의를 가로채지 않도록 방어
+        if (
+            not rule_slots.service_name
+            and parsed.slots.service_name in ("생계급여", "주거급여", "의료급여", "기초생활수급")
+            and (rule_slots.utility_type or parsed.slots.utility_type)
+            and any(pat.search(cleaned_text) for pat, _ in EXPLICIT_BENEFIT_PATTERNS)
         ):
             parsed.slots.service_name = None
         # Only retain benefit status from a confirmed slot or an explicit user expression.
@@ -591,7 +662,7 @@ class IntentService:
             elif needs_followup and (
                 effective_clarify >= max_clarify
                 or (parsed.missing_slots and not missing_slots)
-                or self._has_enough_slots(parsed.intent, final_slots, cleaned_text)
+                or self._has_enough_slots(parsed.intent, final_slots, cleaned_text, slot_states)
             ):
                 needs_followup = False
                 missing_slots = []
