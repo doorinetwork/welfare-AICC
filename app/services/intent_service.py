@@ -105,6 +105,8 @@ def build_standalone_query(
         parts.append(f"장기요양 {slots.ltc_grade}")
     if slots.dementia_dx:
         parts.append(f"치매 {slots.dementia_dx}")
+    if slots.disability_reg == "있음":
+        parts.append("장애인")
     if slots.service_name:
         parts.append(slots.service_name)
     if slots.utility_type:
@@ -175,7 +177,7 @@ def build_unified_system_prompt(policy: dict = POLICY) -> str:
         f"- interest_theme: {', '.join(cat['interest_theme'])} 중 해당 항목",
         f"- benefit_status: {', '.join(cat['benefit_status'])} 중 1개",
         f"- housing_tenure: {', '.join(cat['housing_tenure'])} 중 1개",
-        f"- ltc_grade: {', '.join(cat['ltc_grade'])} 중 1개 / dementia_dx: {', '.join(cat['dementia_dx'])} 중 1개",
+        f"- ltc_grade: {', '.join(cat['ltc_grade'])} 중 1개 / dementia_dx: {', '.join(cat['dementia_dx'])} 중 1개 / disability_reg: {', '.join(cat.get('disability_reg', ['있음', '없음']))} 중 1개(단순 장애인 제도 문의가 아닌 본인 등록·보유 진술일 때만)",
         f"- utility_type: {', '.join(cat['utility_type'])} 중 1개 / caller_role: {', '.join(cat['caller_role'])} 중 1개",
         "- region_sido(시/도 정규명), region_sigungu(시/군/구명), age(정수), service_name(표준 제도명), query_keywords(1~4개)",
         "- 음성 인식(STT) 오타 보정: 발음 유사 오인식('기초연근'->'기초연금', '차산위'->'차상위', '인데아파트'->'공공임대')은 문맥상 표준 복지 용어로 보정해 추출하되, 실제 없는 지역명이나 의도가 불명확한 오타는 추측하지 말고 되묻기(needs_followup=true)로 확인한다.",
@@ -369,6 +371,7 @@ class IntentService:
                 slots.life_cycle
                 or slots.age is not None
                 or slots.household_type
+                or slots.disability_reg
                 or slots.interest_theme
                 or slots.utility_type
             )

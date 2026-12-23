@@ -17,7 +17,11 @@ from app.rag.debug import record_payload
 from app.schemas.call_state import CallState
 from app.schemas.intent import birth_year_age_question
 from app.services.intent_service import IntentService
-from app.services.pipeline_router import UNKNOWN_REPLY_RE, _run_safety_gate
+from app.services.pipeline_router import (
+    UNKNOWN_REPLY_RE,
+    _run_safety_gate,
+    infer_missing_slots_from_question,
+)
 
 
 def make_guard_node(intent_service: IntentService):
@@ -79,9 +83,15 @@ def make_guard_node(intent_service: IntentService):
             return {"cleaned_text": cleaned_text, "blocked": True, "final_answer": reply}
 
         # 원칙 3: 직전 되묻기에 '모름'으로 답한 슬롯은 unknown 확정 처리
-        if call_state is not None and call_state.last_missing_slots and UNKNOWN_REPLY_RE.search(cleaned_text):
-            call_state.mark_slots_unknown(call_state.last_missing_slots)
-            call_state.last_missing_slots = []
+        if call_state is not None and UNKNOWN_REPLY_RE.search(cleaned_text):
+            asked_slots = list(call_state.last_missing_slots)
+            if not asked_slots and not was_safety_check:
+                asked_slots = infer_missing_slots_from_question(
+                    call_state.pending_followup_question or call_state.last_assistant_reply
+                )
+            if asked_slots:
+                call_state.mark_slots_unknown(asked_slots)
+                call_state.last_missing_slots = []
 
         return {
             "cleaned_text": cleaned_text,
