@@ -1288,6 +1288,86 @@ def test_dialog_context_and_intent_boundaries() -> None:
     print("  [PASS] dialog context passing & intent boundaries (A+B)")
 
 
+def test_phase1_slot_rules_and_negation_boundaries() -> None:
+    svc = IntentService()
+
+    # 1) housing_tenure: 부분문자열('수급자가')·제도명('공공임대주택', '월세 지원')·일반비교 차단 vs 본인 진술 보존
+    assert extract_slots_rule("수급자가 참여해서 일당 받는 일자리 지원이 있나요?").housing_tenure is None
+    assert extract_slots_rule("통합공공임대주택 일반공급 소득 기준이 어떻게 돼요?").housing_tenure is None
+    assert extract_slots_rule("행복주택 들어가면 월세가 주변보다 얼마나 싼가요?").housing_tenure is None
+    assert extract_slots_rule("월세나 전세 사는 사람하고 자기 집 있는 사람하고 어떻게 달라요?").housing_tenure is None
+    assert extract_slots_rule("기초연금 말고 월세 지원 알려줘").housing_tenure is None
+    assert extract_slots_rule("아버지가 본인 집을 맡기고 매달 생활비 타 쓰는 연금").housing_tenure == "자가"
+    assert extract_slots_rule("자가로 살고 있어요").housing_tenure == "자가"
+    assert extract_slots_rule("전세 살고 있어요").housing_tenure == "전세"
+    assert extract_slots_rule("임대아파트 사는데 지원이 있나요?").housing_tenure == "공공임대"
+
+    # 2) ltc_grade: 조사·부사가 개입된 미보유 표현 매칭 + 등급 보유/예측 구분
+    assert extract_slots_rule("장기요양 등급은 아직 없는데 돌봄이 필요해요").ltc_grade == "없음"
+    assert extract_slots_rule("등급은 없는데 어제 퇴원했어요").ltc_grade == "없음"
+    assert extract_slots_rule("장기요양 등급을 아직 안 받았어요").ltc_grade == "없음"
+    assert extract_slots_rule("장기요양 등급 받았어요").ltc_grade == "등급 있음"
+    assert extract_slots_rule("이 정도면 장기요양 4등급은 나오겠죠?").ltc_grade is None
+
+    # 3) sigungu 자기정정: 두 지역 사이 '아니/말고'만 후행 채택, 일반 '아니' 담화·단순 두 지역은 선행 유지
+    s_repair = extract_slots_rule("수원... 아니 성남에 사는 예순일곱이에요")
+    assert s_repair.region_sigungu == "성남시" and s_repair.region_sido == "경기도"
+    assert extract_slots_rule("인천 말고 부천에 살고 있어요").region_sigungu == "부천시"
+    assert extract_slots_rule("아니 그게 아니라 수원에 살고 있어요").region_sigungu == "수원시"
+    assert extract_slots_rule("수원에서 성남으로 이사 갈 예정이에요").region_sigungu == "수원시"
+    # 동명이지역('고성군', '서구')은 시·도 자동 추론 금지, 명시적 불일치('부산 은평구')는 감지 유지
+    assert extract_slots_rule("고성군 노인 복지 알려줘").region_sido is None
+    assert extract_slots_rule("서구 복지 알려줘").region_sido is None
+    s_bad_pair = extract_slots_rule("부산 은평구 복지 알려줘")
+    assert s_bad_pair.region_sido == "부산광역시" and s_bad_pair.region_sigungu == "은평구"
+
+    # 4) household_type 부정('혼자 아니'): 규칙 억제 + intent!=ctrl.correct여도 prev_slots 상충값 제거
+    s_no_alone = extract_slots_rule("혼자 아니고 영감이랑 둘이 살아요")
+    assert "1인가구" not in s_no_alone.household_type and "부부가구" in s_no_alone.household_type
+    s_only_neg = extract_slots_rule("혼자 아니에요")
+    assert s_only_neg.household_type == []
+
+    raw_amt = json.dumps({
+        "intent": "ask.amount",
+        "sentiment": "neutral",
+        "slots": {"household_type": ["1인가구", "부부가구"], "service_name": "기초연금"},
+        "needs_followup": False,
+        "missing_slots": [],
+    })
+    prev_alone = WelfareSlots(age_band="70+", household_type=["혼자"])
+    res_corr = svc._finalize_result(
+        "혼자 아니고 영감이랑 둘이 같이 받으면 얼마예요?",
+        raw_amt,
+        prev_alone,
+        extract_slots_rule("혼자 아니고 영감이랑 둘이 같이 받으면 얼마예요?"),
+        0.0,
+    )
+    assert "혼자" not in res_corr.slots.household_type
+    assert "1인가구" not in res_corr.slots.household_type
+    assert "부부가구" in res_corr.slots.household_type
+
+    # 5) utility_type -> 다른 복지 제도 전환 시 topic_changed=True로 이전 utility_type 초기화
+    prev_util = WelfareSlots(age_band="70+", household_type=["혼자"], utility_type="통신")
+    raw_pension = json.dumps({
+        "intent": "ask.amount",
+        "sentiment": "neutral",
+        "slots": {"service_name": "기초연금"},
+        "needs_followup": False,
+        "missing_slots": [],
+    })
+    res_sw = svc._finalize_result(
+        "아버지 조건으로 기초연금 최대 얼마 나오나요?",
+        raw_pension,
+        prev_util,
+        extract_slots_rule("아버지 조건으로 기초연금 최대 얼마 나오나요?"),
+        0.0,
+    )
+    assert res_sw.topic_changed is True
+    assert res_sw.slots.utility_type is None
+    assert res_sw.slots.service_name == "기초연금"
+    print("  [PASS] Phase 1 deterministic slot rules & negation/topic-switch boundaries")
+
+
 def main() -> None:
     print("[1] Offline unit & SSE contract tests")
     test_rule_slots_and_multiturn_merge()
@@ -1301,6 +1381,7 @@ def main() -> None:
     test_v21_revisions()
     test_v23_langgraph_agents_and_json_policies()
     test_dialog_context_and_intent_boundaries()
+    test_phase1_slot_rules_and_negation_boundaries()
 
     if "--live" in sys.argv:
         print("[2] Live Ollama SSE E2E tests")
