@@ -49,6 +49,22 @@ logger = logging.getLogger("uvicorn.error")
 UNKNOWN_REPLY_RE = re.compile(
     r"(?:잘\s*몰라|모르겠|기억\s*(?:이\s*)?안\s*나|확실하지\s*않|글쎄요|알\s*수\s*없)"
 )
+_CLARIFY_QUESTION_SLOT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"기초생활수급|차상위|의료급여|수급\s*자격|받고\s*계신\s*지원"), "benefit_status"),
+    (re.compile(r"장기요양\s*등급"), "ltc_grade"),
+    (re.compile(r"치매\s*진단|검사\s*전"), "dementia_dx"),
+    (re.compile(r"자가|전세|월세|공공임대"), "housing_tenure"),
+    (re.compile(r"혼자\s*사시|부부\s*가구|가족과\s*함께"), "household_type"),
+)
+
+
+def infer_missing_slots_from_question(question: Optional[str]) -> list[str]:
+    if not question or "?" not in question:
+        return []
+    for pat, slot_key in _CLARIFY_QUESTION_SLOT_PATTERNS:
+        if pat.search(question):
+            return [slot_key]
+    return []
 # 사례 5: 동문서답·오인식을 지적하는 발화 감지 (ctrl.correct 제외, 2턴 이후 이해 실패 자동 누적)
 MISUNDERSTAND_SIGNAL_RE = re.compile(
     r"(?:내\s*말\s*못\s*알아들|말귀(?:를)?\s*못\s*알아|엉뚱한\s*소리|동문서답|"
@@ -772,9 +788,15 @@ def process_user_turn(
         return early
 
     # 원칙 3: 직전 재질문에 모름으로 답한 슬롯은 unknown으로 확정
-    if state.last_missing_slots and UNKNOWN_REPLY_RE.search(cleaned_text):
-        state.mark_slots_unknown(state.last_missing_slots)
-        state.last_missing_slots = []
+    if UNKNOWN_REPLY_RE.search(cleaned_text):
+        asked_slots = list(state.last_missing_slots)
+        if not asked_slots and not was_safety_check:
+            asked_slots = infer_missing_slots_from_question(
+                state.pending_followup_question or state.last_assistant_reply
+            )
+        if asked_slots:
+            state.mark_slots_unknown(asked_slots)
+            state.last_missing_slots = []
 
     effective_prev = state.slots if state.compact_slots() else prev_slots
     ctx_kwargs: dict = {}
@@ -828,9 +850,15 @@ async def aprocess_user_turn(
         return early
 
     # 원칙 3: 직전 재질문에 모름으로 답한 슬롯은 unknown으로 확정
-    if state.last_missing_slots and UNKNOWN_REPLY_RE.search(cleaned_text):
-        state.mark_slots_unknown(state.last_missing_slots)
-        state.last_missing_slots = []
+    if UNKNOWN_REPLY_RE.search(cleaned_text):
+        asked_slots = list(state.last_missing_slots)
+        if not asked_slots and not was_safety_check:
+            asked_slots = infer_missing_slots_from_question(
+                state.pending_followup_question or state.last_assistant_reply
+            )
+        if asked_slots:
+            state.mark_slots_unknown(asked_slots)
+            state.last_missing_slots = []
 
     effective_prev = state.slots if state.compact_slots() else prev_slots
     ctx_kwargs: dict = {}
