@@ -79,6 +79,9 @@ SLOT_KEY_ALIASES = {
     "dementia_dx": "dementia_dx",
     "target.dementia_dx": "dementia_dx",
     "치매진단": "dementia_dx",
+    "disability_reg": "disability_reg",
+    "target.disability_reg": "disability_reg",
+    "장애등록": "disability_reg",
     "caller_role": "caller_role",
     "interest_theme": "interest_theme",
     "관심주제": "interest_theme",
@@ -218,6 +221,8 @@ class CallState(BaseModel):
             self.slot_states["ltc_grade"] = source
         if d.get("dementia_dx"):
             self.slot_states["dementia_dx"] = source
+        if d.get("disability_reg"):
+            self.slot_states["disability_reg"] = source
         if d.get("caller_role"):
             self.slot_states["caller_role"] = source
         if d.get("interest_theme"):
@@ -350,6 +355,8 @@ class CallState(BaseModel):
             profile_parts.append(f"수급={d['benefit_status']}")
         if d.get("housing_tenure"):
             profile_parts.append(f"주거={d['housing_tenure']}")
+        if d.get("disability_reg"):
+            profile_parts.append(f"장애등록={d['disability_reg']}")
         profile_text = ", ".join(profile_parts) if profile_parts else "미확인"
 
         raw_caller = d.get("caller_role") or "본인"
@@ -393,6 +400,8 @@ class CallState(BaseModel):
             parts.append(f"장기요양={d['ltc_grade']}")
         if d.get("dementia_dx"):
             parts.append(f"치매진단={d['dementia_dx']}")
+        if d.get("disability_reg"):
+            parts.append(f"장애등록={d['disability_reg']}")
         if d.get("service_name"):
             parts.append(f"현재제도={d['service_name']}")
         if self.already_told:
