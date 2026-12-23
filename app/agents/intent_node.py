@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import httpx
 from langgraph.runtime import Runtime
 
 from app.agents.state import CounselState, TurnContext
@@ -27,8 +28,10 @@ def make_intent_node(intent_service: IntentService):
         slots_before_resolution = effective_prev
         slot_states = call_state.slot_states if call_state is not None else None
         clarify_count = call_state.clarify_count if call_state is not None else 0
+        t3_candidate = bool(state.get("t3_candidate"))
+        t3_candidate_rule = state.get("t3_candidate_rule")
         choices = call_state.service_choices if call_state else None
-        if choices and call_state.last_missing_slots == ["service_name"]:
+        if choices and not t3_candidate and call_state.last_missing_slots == ["service_name"]:
             if ctx.call_mode:
                 reply = "".join(cleaned_text.split()).rstrip(".!?")
                 if reply in {"다시요", "다시말해주세요", "다시말씀해주세요", "뭐라고요", "잘못들었어요"} or (
@@ -94,13 +97,27 @@ def make_intent_node(intent_service: IntentService):
             if prev_user:
                 ctx_kwargs["prev_user_utterance"] = prev_user
 
-        analysis = await intent_service.aanalyze(
-            cleaned_text,
-            prev_slots=effective_prev,
-            slot_states=slot_states,
-            clarify_count=clarify_count,
-            **ctx_kwargs,
-        )
+        if t3_candidate:
+            ctx_kwargs["skip_fast_path"] = True
+
+        try:
+            analysis = await intent_service.aanalyze(
+                cleaned_text,
+                prev_slots=effective_prev,
+                slot_states=slot_states,
+                clarify_count=clarify_count,
+                **ctx_kwargs,
+            )
+        except (httpx.TimeoutException, httpx.HTTPError):
+            if not t3_candidate:
+                raise
+            analysis = IntentAnalysisResult(
+                cleaned_text=cleaned_text,
+                intent="ctrl.agent",
+                sentiment="angry" if t3_candidate_rule == "R10" else "neutral",
+                analysis_source="safety_guard",
+            )
+            return {"analysis": analysis, "p4_error": True, "context_resolution": "p4_error"}
         if program and analysis.intent in INFO_INTENTS and analysis.crisis_flag == "none":
             analysis.slots = analysis.slots.model_copy(update={"service_name": program})
             analysis.pair_id = f"{analysis.intent}:{program}"
