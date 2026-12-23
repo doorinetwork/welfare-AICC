@@ -49,7 +49,7 @@ class _StubIntentService:
         self.policy = load_intent_policy()
         self._factory = result_factory
 
-    def analyze(self, cleaned_text: str, *, prev_slots=None, slot_states=None, clarify_count: int = 0):
+    def analyze(self, cleaned_text: str, *, prev_slots=None, slot_states=None, clarify_count: int = 0, **_kwargs):
         if self._factory is not None:
             return self._factory(cleaned_text, prev_slots, slot_states, clarify_count)
         return IntentAnalysisResult(
@@ -907,8 +907,8 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
             return "[복지서비스 검색 결과]\n- 기초연금: 만 65세 이상 소득인정액 기준 지원"
 
     class _AsyncStubIntent(_StubIntentService):
-        async def aanalyze(self, cleaned_text, *, prev_slots=None, slot_states=None, clarify_count=0):
-            return self.analyze(cleaned_text, prev_slots=prev_slots, slot_states=slot_states, clarify_count=clarify_count)
+        async def aanalyze(self, cleaned_text, *, prev_slots=None, slot_states=None, clarify_count=0, **_kwargs):
+            return self.analyze(cleaned_text, prev_slots=prev_slots, slot_states=slot_states, clarify_count=clarify_count, **_kwargs)
 
     async def run_graph_checks() -> None:
         # (a) 문맥 위기(P4 clear_crisis): rag/answer 미호출, 즉시 109 안내 및 tier1_locked=True
@@ -1198,6 +1198,96 @@ def test_live_ollama_sse_e2e() -> None:
 
 
 
+def test_dialog_context_and_intent_boundaries() -> None:
+    svc = IntentService()
+
+    # 1) 단일턴(문맥 없음): 페이로드 원문 유지
+    single = svc._build_user_payload("기초연금 신청 서류 알려줘", None, extract_slots_rule("기초연금 신청 서류 알려줘"))
+    assert "[직전 대화 문맥]" not in single
+
+    # 2) 멀티턴 되묻기 문맥: prev_intent + pending_followup_question + prev_user_utterance 전달 및 계승 예외 규칙 포함
+    multi = svc._build_user_payload(
+        "○○구예요.",
+        WelfareSlots(region_sido="경기도", region_sigungu="성남시"),
+        extract_slots_rule("○○구예요."),
+        prev_intent="ask.contact",
+        pending_followup_question="어느 구에 거주하고 계신가요?",
+        prev_user_utterance="예방접종 문의처 알려주세요",
+    )
+    assert "[직전 대화 문맥]" in multi
+    assert "직전 의도(prev_intent): ask.contact" in multi
+    assert "대기 중인 되묻기 질문: 어느 구에 거주하고 계신가요?" in multi
+    assert "crisis_flag" in multi and "ctrl.correct" in multi
+
+    # 3) 되묻기 응답에 대해 fast-path 우회 금지 (LLM P4로 전달되어 crisis_flag 보존)
+    assert svc.fast_path("○○구예요.") is None
+    assert svc.fast_path("잘 모르겠어요.") is None
+    raw_crisis = json.dumps({
+        "intent": "crisis_emergency",
+        "sentiment": "frustrated",
+        "crisis_flag": "clear_crisis",
+        "crisis_rule": "R1",
+        "slots": {},
+        "needs_followup": False,
+        "missing_slots": [],
+    })
+    res_crisis = svc._finalize_result("이제 끝내고 싶어요", raw_crisis, WelfareSlots(), WelfareSlots(), 0.0)
+    assert res_crisis.crisis_flag == "clear_crisis" and res_crisis.intent == "crisis_emergency"
+
+    # 4) CallState last_intent / pending_followup_question 누적 및 안전확인 직후 문맥 비전달 검증
+    captured_calls: list[dict] = []
+
+    class _CaptureIntent(_StubIntentService):
+        def analyze(self, cleaned_text, *, prev_slots=None, slot_states=None, clarify_count=0, **kwargs):
+            captured_calls.append({"text": cleaned_text, "kwargs": dict(kwargs)})
+            if "어느 지역" in cleaned_text or "복지" in cleaned_text:
+                return IntentAnalysisResult(
+                    cleaned_text=cleaned_text,
+                    intent="ask.contact",
+                    sentiment="neutral",
+                    needs_followup=True,
+                    missing_slots=["region"],
+                    followup_question="어느 지역에 거주하고 계신가요?",
+                )
+            return IntentAnalysisResult(
+                cleaned_text=cleaned_text,
+                intent="ask.contact",
+                sentiment="neutral",
+                slots=merge_slots(prev_slots, extract_slots_rule(cleaned_text)),
+            )
+
+    cs = CallState()
+    cap_svc = _CaptureIntent()
+    d1 = process_user_turn("복지 문의처 알려줘", call_state=cs, intent_service=cap_svc)
+    assert d1.action == "ask_followup"
+    assert cs.last_intent == "ask.contact"
+    assert cs.pending_followup_question == "어느 지역에 거주하고 계신가요?"
+
+    d2 = process_user_turn("수원시예요", call_state=cs, intent_service=cap_svc)
+    assert d2.should_call_agent is True
+    assert captured_calls[-1]["kwargs"].get("prev_intent") == "ask.contact"
+    assert captured_calls[-1]["kwargs"].get("pending_followup_question") == "어느 지역에 거주하고 계신가요?"
+    assert cs.pending_followup_question is None
+
+    # safety_check 직후 부인 응답 시에는 직전 안전확인 질문을 되묻기 문맥으로 전달하지 않음
+    cs_sc = CallState(
+        pending_safety_check=True,
+        pending_safety_rule="R1",
+        last_intent="ask.explore",
+        last_assistant_reply="혹시 지금 스스로를 해치거나 위급한 상황이신가요?",
+    )
+    process_user_turn("아뇨 그런 뜻은 아니고 기초연금 문의예요", call_state=cs_sc, intent_service=cap_svc)
+    assert "prev_intent" not in captured_calls[-1]["kwargs"]
+    assert "pending_followup_question" not in captured_calls[-1]["kwargs"]
+
+    # 5) 시스템 프롬프트 의도 경계 정비 확인
+    prompt = svc.system_prompt
+    assert "ask.explore:" in prompt and "ask.eligibility:" in prompt
+    assert "ask.apply:" in prompt and "ask.contact:" in prompt
+    assert "ctrl.correct:" in prompt and "crisis_flag" in prompt
+    print("  [PASS] dialog context passing & intent boundaries (A+B)")
+
+
 def main() -> None:
     print("[1] Offline unit & SSE contract tests")
     test_rule_slots_and_multiturn_merge()
@@ -1210,6 +1300,7 @@ def main() -> None:
     test_pair_table_forbidden_slots_and_multiturn()
     test_v21_revisions()
     test_v23_langgraph_agents_and_json_policies()
+    test_dialog_context_and_intent_boundaries()
 
     if "--live" in sys.argv:
         print("[2] Live Ollama SSE E2E tests")

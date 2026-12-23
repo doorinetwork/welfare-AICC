@@ -29,6 +29,7 @@ def make_guard_node(intent_service: IntentService):
         call_state = ctx.call_state
         call_state.next_turn()
         slots_before = call_state.compact_slots()
+        was_safety_check = bool(call_state.pending_safety_check)
         record_payload("raw_input", "received", text=ctx.question)
 
         try:
@@ -87,6 +88,7 @@ def make_guard_node(intent_service: IntentService):
             "pii_masked": pii_masked,
             "pii_notice": pii_notice,
             "slots_before": slots_before,
+            "was_safety_check": was_safety_check,
             "blocked": False,
         }
 

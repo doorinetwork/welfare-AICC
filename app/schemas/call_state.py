@@ -160,6 +160,8 @@ class CallState(BaseModel):
     last_escalation_rule: Optional[EscalationRule] = None
     clarify_count: int = 0
     last_missing_slots: list[str] = Field(default_factory=list)
+    last_intent: Optional[str] = None
+    pending_followup_question: Optional[str] = None
     service_choices: ServiceChoices | None = None
     slots: WelfareSlots = Field(default_factory=WelfareSlots)
     slot_states: dict[str, SlotStatus] = Field(default_factory=dict)
@@ -240,6 +242,7 @@ class CallState(BaseModel):
             self.slot_states.pop(key, None)
         self.clarify_count = 0
         self.last_missing_slots = []
+        self.pending_followup_question = None
         self.topic_misunderstand_count = 0
         self.same_topic_turns = 0
         self.general_amount_guided = False

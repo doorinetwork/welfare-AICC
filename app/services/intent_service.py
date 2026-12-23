@@ -150,17 +150,15 @@ def build_unified_system_prompt(policy: dict = POLICY) -> str:
     lines.extend([
         "",
         "[의도 경계 기준]",
-        "- 특정 제도명 없이 본인 조건으로 받을 수 있는 복지를 찾거나 막연히 물으면 ask.explore.",
-        "- 특정 제도의 자격·대상·소득 기준을 물으면 ask.eligibility.",
-        "- 지원 금액·월 지급액·본인부담·요금 감면액을 물으면 ask.amount (개인 집값·연금 등 사정이 섞인 1차 금액 문의도 정상 ask.amount로 분류).",
-        "- 신청 장소·구비서류·신청 절차·대리신청 방법을 물으면 ask.apply.",
-        "- 담당 기관명이나 공식 전화번호만 단순 문의하면 ask.contact (필수 슬롯 0개).",
-        "- 상담원/직원 직접 연결 요청은 ctrl.agent.",
-        "- 방금 말한 지역·가구·제도명을 고치면('아니 혼자 안 살아', '기초연금 말고 장애인연금') ctrl.correct.",
-        "- 못 들었거나 쉽게 다시 설명해 달라고 하면 ctrl.repeat.",
-        "- 아까 물어보던 이전 복지 주제로 돌아가려 하면 ctrl.resume.",
-        "- 상담 종료 의사('고마워 끊을게', '수고하세요')는 ctrl.end.",
-        "- 복지서비스와 무관한 일반 질문(날씨·주식·코딩·맛집·택배 등)은 out_of_scope.",
+        "- ask.explore: 특정 제도 없이 받을 수 있는 복지를 폭넓게 찾거나('받을 수 있는 복지 뭐 있어?'), 구체적 서비스 내용을 묘사하더라도 제도 이름·구성·유형별 지원 방식을 묻는 질문('그 이름이 뭐예요?', '어떤 서비스가 포함되나요?', '유형별로 어떻게 도와주나요?').",
+        "- ask.eligibility: 특정 제도나 구체적 지원 항목(돌봄·주거개선·일자리·의료비·생활수당 등)의 대상·자격·소득 기준이나 해당 지역·조건에서의 지원·운영 여부를 묻는 질문('~사업이 있나요?', '~운영되나요?', '~대상이 되나요?'). 구체적 금액('얼마', '몇 퍼센트')이 아닌 단순 비용 지원 여부 확인도 ask.eligibility.",
+        "- ask.amount: 지원 금액·월 지급액·연간 한도·본인부담 비율·요금 감면액 등 구체적 액수·비율 문의 (개인 집값·연금 등 사정이 섞인 1차 금액 문의도 정상 ask.amount).",
+        "- ask.apply: 신청 방법·절차·구비서류·대리신청·이의신청, 영수증 사후 청구/제출 가능 여부, 수급 정보(주소·계좌 등) 변경 절차 문의.",
+        "- ask.contact: 절차·서류가 아니라 문의·상담할 담당 기관명·관할 처소·공식 전화번호 문의('어디로 알아보면/전화하면 돼요?', 필수 슬롯 0개).",
+        "- ctrl.agent: 상담원/직원 직접 연결 요청 또는 챗봇 대화 거부.",
+        "- ctrl.correct: 이전 턴에 이미 확정된 조건(지역·가구·제도명 등)을 명시적으로 부정·교체할 때만 분류('아니 혼자 아니고 부부예요', '기초연금 말고 장애인연금' — 조건을 고치며 금액·자격을 함께 물어도 ctrl.correct). 되묻기 질문에 대한 단순 응답·선택·하위 지역 구체화나, 한 문장 안에서 스스로 말실수를 고친 경우는 ctrl.correct가 아니라 원래 ask.* 유지.",
+        "- ctrl.repeat: 못 들었거나 쉽게 다시 설명 요청 / ctrl.resume: 이전 복지 주제로 복귀 / ctrl.end: 상담 종료 의사.",
+        "- out_of_scope: 복지서비스와 무관한 일반 질문(날씨·주식·코딩·맛집·택배 등).",
         "",
         "[2. 감정(sentiment) 기준 — 반어법·비꼬기 주의]",
         "- positive: 진심 어린 감사·만족·칭찬 ('친절하게 알려주셔서 감사합니다')",
@@ -225,16 +223,21 @@ class IntentService:
         self.policy = policy or load_intent_policy()
         self.fast_classifier = fast_classifier
         self.enable_fast_classifier = bool(settings.enable_fast_classifier) if settings else False
+        self.enable_dialog_context = True
         self.system_prompt = build_unified_system_prompt(self.policy)
         self.json_schema = UnifiedLLMOutput.model_json_schema()
 
-    # 멀티턴 누적 조건과 모름 확정 슬롯을 프롬프트에 함께 전달해 중복 재질문 방지
+    # 멀티턴 누적 조건과 모름 확정 슬롯, 대기 중인 되묻기 문맥을 프롬프트에 함께 전달
     def _build_user_payload(
         self,
         cleaned_text: str,
         prev_slots: Optional[WelfareSlots],
         rule_slots: WelfareSlots,
         slot_states: Optional[dict[str, str]] = None,
+        *,
+        prev_intent: Optional[str] = None,
+        pending_followup_question: Optional[str] = None,
+        prev_user_utterance: Optional[str] = None,
     ) -> str:
         known = merge_slots(
             prev_slots, rule_slots, topic_changed=starts_new_search_topic(cleaned_text, prev_slots, rule_slots),
@@ -250,6 +253,28 @@ class IntentService:
             sections.append(
                 f"[모름으로 확정된 조건 — 다시 묻지 말 것]\n{json.dumps(unknown_keys, ensure_ascii=False)}"
             )
+        context_lines: list[str] = []
+        if self.enable_dialog_context:
+            if prev_intent:
+                context_lines.append(f"- 직전 의도(prev_intent): {prev_intent}")
+            if prev_user_utterance:
+                context_lines.append(f"- 직전 사용자 질문: {prev_user_utterance}")
+            if pending_followup_question:
+                context_lines.append(f"- 대기 중인 되묻기 질문: {pending_followup_question}")
+        if context_lines:
+            if pending_followup_question:
+                context_lines.append(
+                    "- 기준: 위 되묻기에 대한 단순 답변·보충·모름 응답이면 직전 질문 의도를 유지하세요"
+                    "(직전 질문이 폭넓은 복지 탐색이면 조건·부담 분야를 보충해도 ask.explore 유지). "
+                    "기존 조건 부정·교체(ctrl.correct), 새 주제 전환, 제어·위기(crisis_flag)면 현재 발화 기준으로 판단하고, "
+                    "슬롯은 [현재까지 확인된 조건]과 [사용자 발화]만 기준으로 추출하세요."
+                )
+            else:
+                context_lines.append(
+                    "- 기준: 직전 의도는 참고만 하세요. 기존 조건 부정·교체는 ctrl.correct, "
+                    "새 주제 전환·제어·위기(crisis_flag)면 현재 발화 기준으로 판단하세요."
+                )
+            sections.append("[직전 대화 문맥]\n" + "\n".join(context_lines))
         if not sections:
             return cleaned_text
         sections.append(f"[사용자 발화]\n{cleaned_text}")
@@ -601,6 +626,9 @@ class IntentService:
         prev_slots: Optional[WelfareSlots] = None,
         slot_states: Optional[dict[str, str]] = None,
         clarify_count: int = 0,
+        prev_intent: Optional[str] = None,
+        pending_followup_question: Optional[str] = None,
+        prev_user_utterance: Optional[str] = None,
     ) -> IntentAnalysisResult:
         t0 = time.perf_counter()
         rule_slots = extract_slots_rule(cleaned_text)
@@ -609,7 +637,15 @@ class IntentService:
         if fast is not None:
             return fast
 
-        payload = self._build_user_payload(cleaned_text, prev_slots, rule_slots, slot_states)
+        payload = self._build_user_payload(
+            cleaned_text,
+            prev_slots,
+            rule_slots,
+            slot_states,
+            prev_intent=prev_intent,
+            pending_followup_question=pending_followup_question,
+            prev_user_utterance=prev_user_utterance,
+        )
         body = self._build_request_body(payload)
         with httpx.Client(timeout=self.timeout_sec) as client:
             resp = client.post(f"{self.base_url}/api/chat", json=body)
@@ -627,6 +663,9 @@ class IntentService:
         prev_slots: Optional[WelfareSlots] = None,
         slot_states: Optional[dict[str, str]] = None,
         clarify_count: int = 0,
+        prev_intent: Optional[str] = None,
+        pending_followup_question: Optional[str] = None,
+        prev_user_utterance: Optional[str] = None,
     ) -> IntentAnalysisResult:
         t0 = time.perf_counter()
         rule_slots = extract_slots_rule(cleaned_text)
@@ -635,7 +674,15 @@ class IntentService:
         if fast is not None:
             return fast
 
-        payload = self._build_user_payload(cleaned_text, prev_slots, rule_slots, slot_states)
+        payload = self._build_user_payload(
+            cleaned_text,
+            prev_slots,
+            rule_slots,
+            slot_states,
+            prev_intent=prev_intent,
+            pending_followup_question=pending_followup_question,
+            prev_user_utterance=prev_user_utterance,
+        )
         body = self._build_request_body(payload)
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
             record_payload("intent_prompt", "sent", model=body["model"], messages=body["messages"])
