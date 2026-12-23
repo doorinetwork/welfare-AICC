@@ -65,11 +65,41 @@ def make_intent_node(intent_service: IntentService):
             slot_states=dict(slot_states or {}),
         )
 
+        was_safety_check = bool(state.get("was_safety_check"))
+        ctx_kwargs: dict[str, Any] = {}
+        if not was_safety_check:
+            prev_intent = call_state.last_intent if call_state is not None else None
+            pending_q: str | None = None
+            if call_state is not None:
+                if call_state.pending_followup_question:
+                    pending_q = call_state.pending_followup_question
+                elif call_state.last_assistant_reply and "?" in call_state.last_assistant_reply:
+                    pending_q = call_state.last_assistant_reply
+            if pending_q is None and ctx.history:
+                for role, content in reversed(ctx.history):
+                    if role == "assistant":
+                        if "?" in content:
+                            pending_q = content
+                        break
+            prev_user: str | None = None
+            if pending_q and ctx.history:
+                for role, content in reversed(ctx.history):
+                    if role == "user":
+                        prev_user = content
+                        break
+            if prev_intent:
+                ctx_kwargs["prev_intent"] = prev_intent
+            if pending_q:
+                ctx_kwargs["pending_followup_question"] = pending_q
+            if prev_user:
+                ctx_kwargs["prev_user_utterance"] = prev_user
+
         analysis = await intent_service.aanalyze(
             cleaned_text,
             prev_slots=effective_prev,
             slot_states=slot_states,
             clarify_count=clarify_count,
+            **ctx_kwargs,
         )
         if program and analysis.intent in INFO_INTENTS and analysis.crisis_flag == "none":
             analysis.slots = analysis.slots.model_copy(update={"service_name": program})
