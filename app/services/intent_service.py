@@ -25,8 +25,10 @@ from app.core.settings import (
 from app.guardrails.output_guard import FORBIDDEN_SLOT_REQUEST
 from app.schemas.call_state import normalize_slot_key
 from app.schemas.intent import (
+    HOUSING_GENERIC_COMPARE_RE,
     INFO_INTENTS,
     MEDICAL_SEARCH_TERMS,
+    NO_ALONE_RE,
     NON_SEARCH_INTENTS,
     POLICY,
     SUB_DISTRICTS,
@@ -497,6 +499,14 @@ class IntentService:
             parsed.slots.service_name = None
         # Only retain benefit status from a confirmed slot or an explicit user expression.
         parsed.slots.benefit_status = None
+        if HOUSING_GENERIC_COMPARE_RE.search(cleaned_text):
+            parsed.slots.housing_tenure = None
+
+        no_alone = bool(NO_ALONE_RE.search(cleaned_text))
+        if no_alone and parsed.slots.household_type:
+            parsed.slots.household_type = [
+                h for h in parsed.slots.household_type if h not in ("1인가구", "혼자")
+            ]
 
         if parsed.intent in NON_SEARCH_INTENTS:
             final_slots = WelfareSlots()
@@ -509,7 +519,12 @@ class IntentService:
                 base = base.model_copy(update={"household_type": []})
             final_slots = merge_slots(base, parsed.slots, rule_slots, topic_changed=topic_changed)
         else:
-            final_slots = merge_slots(prev_slots, parsed.slots, rule_slots, topic_changed=topic_changed)
+            base = prev_slots
+            if no_alone and base is not None and base.household_type:
+                base = base.model_copy(
+                    update={"household_type": [h for h in base.household_type if h not in ("1인가구", "혼자")]}
+                )
+            final_slots = merge_slots(base, parsed.slots, rule_slots, topic_changed=topic_changed)
 
         if parsed.intent not in NON_SEARCH_INTENTS and birth_year_age(cleaned_text):
             final_slots = final_slots.model_copy(update={
