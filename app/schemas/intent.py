@@ -402,23 +402,55 @@ def _fuzzy_match_service_token(token: str, *, threshold: float = 0.85) -> Option
     return best_std
 
 
+# 배경 진술(현재 수급 중 / 필요 품목 언급)에 등장한 제도명은 주 문의 대상보다 후순위로 배치
+_ITEM_NEED_TAIL_RE = re.compile(r"^(?:가|이|을|를|도)?필요")
+
+
+def _extract_service_candidates(text: str) -> list[tuple[int, int, int, str]]:
+    service_focus = search_topic_text(text)
+    compact = service_focus.replace(" ", "")
+    bg_spans: list[tuple[int, int]] = []
+    for pat, _ in EXPLICIT_BENEFIT_PATTERNS:
+        for m in pat.finditer(service_focus):
+            start_c = len(service_focus[:m.start()].replace(" ", ""))
+            end_c = len(service_focus[:m.end()].replace(" ", ""))
+            bg_spans.append((start_c, end_c))
+
+    def _is_background(pos: int, end_pos: int) -> int:
+        if any(s <= pos and end_pos <= e for s, e in bg_spans):
+            return 1
+        if _ITEM_NEED_TAIL_RE.match(compact[end_pos:]):
+            return 1
+        return 0
+
+    candidates: list[tuple[int, int, int, str]] = []
+    for alias, std_name in PROGRAM_ALIASES.items():
+        start = 0
+        while True:
+            pos = compact.find(alias, start)
+            if pos == -1:
+                break
+            candidates.append((_is_background(pos, pos + len(alias)), pos, -len(alias), std_name))
+            start = pos + 1
+    for svc in KNOWN_SERVICES:
+        token = svc.replace(" ", "")
+        start = 0
+        while True:
+            pos = compact.find(token, start)
+            if pos == -1:
+                break
+            candidates.append((_is_background(pos, pos + len(token)), pos, -len(token), svc))
+            start = pos + 1
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    return candidates
+
+
 # 한 발화에 언급된 복지제도들을 등장 순서대로 모두 추출 (M5 다중 용건 대기열용)
 def extract_all_services_rule(text: str) -> list[str]:
     service_focus = search_topic_text(text)
-    compact = service_focus.replace(" ", "")
-    candidates: list[tuple[int, int, str]] = []
-    for alias, std_name in PROGRAM_ALIASES.items():
-        pos = compact.find(alias)
-        if pos != -1:
-            candidates.append((pos, -len(alias), std_name))
-    for svc in KNOWN_SERVICES:
-        token = svc.replace(" ", "")
-        pos = compact.find(token)
-        if pos != -1:
-            candidates.append((pos, -len(token), svc))
-    candidates.sort(key=lambda item: (item[0], item[1]))
+    candidates = _extract_service_candidates(text)
     found: list[str] = []
-    for _, _, name in candidates:
+    for _, _, _, name in candidates:
         if name not in found:
             found.append(name)
     if found:
@@ -1050,10 +1082,17 @@ def extract_slots_rule(text: str) -> WelfareSlots:
             data["caller_role"] = role
             break
 
-    # 제도명 추출: 'A 말고 B' 정정 발화는 B에서, 다중 언급 시 등장 순서 첫 번째 제도를 주 용건으로 선택
-    found_services = extract_all_services_rule(text)
-    if found_services:
-        data["service_name"] = found_services[0]
+    # 제도명 추출: 'A 말고 B' 정정 발화는 B에서, 다중 언급 시 주 문의(배경절 제외) 첫 번째 제도를 선택
+    service_cands = _extract_service_candidates(text)
+    if service_cands:
+        top_bg, _, _, top_svc = service_cands[0]
+        # 현재 수급 배경절("~받고 있는데")에만 등장한 급여명이고 별도 요금 항목이 함께 있으면 service_name 선점 방지
+        if not (top_bg == 1 and data["utility_type"] and top_svc in ("생계급여", "주거급여", "의료급여", "기초생활수급")):
+            data["service_name"] = top_svc
+    else:
+        found_services = extract_all_services_rule(text)
+        if found_services:
+            data["service_name"] = found_services[0]
 
     return WelfareSlots.model_validate(data)
 

@@ -2,6 +2,7 @@ import re
 from collections.abc import Sequence
 
 from app.guardrails import normalize_and_mask
+from app.rag.keywords import BROAD, content_words
 from app.schemas.intent import (
     MEDICAL_SEARCH_TERMS, PROGRAM_ALIASES, TOPIC_SWITCH_RE, IntentAnalysisResult, WelfareSlots,
     extract_all_services_rule, extract_search_topic_keywords,
@@ -51,6 +52,12 @@ def resolve_program(
         return None, "current_topic"
     if not refers_to_context(text):
         return None, "not_required"
+    if not history and not (slots and slots.service_name):
+        m_ref = CONTEXT_REFERENCE.search(text)
+        if m_ref and m_ref.start() > 0:
+            prefix_words = content_words(text[:m_ref.start()])
+            if len(prefix_words) >= 2 and any(w not in BROAD for w in prefix_words):
+                return None, "current_topic"
     if slots and slots.service_name:
         return slots.service_name, "active_topic"
     programs = recent_programs(history)
