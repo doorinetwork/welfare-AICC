@@ -804,6 +804,45 @@ def _normalize_utility_type(raw: str) -> Optional[str]:
 
 TOPIC_SWITCH_RE = re.compile(r"다른\s*(?:얘기|이야기|질문|주제)|별개로|그건\s*됐고")
 MEDICAL_SEARCH_TERMS = ("수술", "의료비")
+NO_ALONE_RE = re.compile(r"혼자\s*(?:안\s*살|아니|가\s*아니)")
+LTC_NO_GRADE_RE = re.compile(r"(?:장기요양\s*)?등급[은이가도을]?\s*(?:아직\s*)?(?:없|안\s*받|못\s*받)")
+LTC_SPECULATIVE_RE = re.compile(r"[1-5]등급[은이가도]?\s*(?:나오겠|나올까|될까|맞|인가)")
+SELF_REPAIR_BETWEEN_RE = re.compile(r"아니|말고")
+HOUSING_GENERIC_COMPARE_RE = re.compile(
+    r"(?:월세나\s*전세|전세나\s*월세|(?:월세|전세|자가|집)\s*(?:사는|있는)\s*사람"
+    r"|(?:들어가면|입주하면|당첨되면).{0,15}(?:월세|전세|임대료))"
+)
+HOUSING_PROGRAM_SUFFIX_RE = re.compile(r"^\s*(?:주택|지원|특별지원|보증금|대출|자금|급여|바우처)")
+
+_HOUSING_KEYWORD_RES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (
+        re.compile(
+            r"(?<![가-힣])"
+            + (
+                r"내\s*집" if kw == "내집"
+                else r"본인\s*집" if kw == "본인집"
+                else r"세\s*살아" if kw == "세살아"
+                else r"세\s*사는데" if kw == "세사는데"
+                else r"임대\s*아파트" if kw == "임대아파트"
+                else re.escape(kw)
+            )
+        ),
+        val,
+    )
+    for kw, val in HOUSING_KEYWORDS
+)
+
+
+def _extract_housing_tenure(text: str) -> Optional[str]:
+    if HOUSING_GENERIC_COMPARE_RE.search(text):
+        return None
+    for pat, val in _HOUSING_KEYWORD_RES:
+        for m in pat.finditer(text):
+            tail = text[m.end():]
+            if HOUSING_PROGRAM_SUFFIX_RE.match(tail):
+                continue
+            return val
+    return None
 
 
 def search_topic_text(text: str) -> str:
@@ -825,6 +864,8 @@ def starts_new_search_topic(text: str, previous: WelfareSlots | None, current: W
     if TOPIC_SWITCH_RE.search(text) or ("말고" in text and current.query_keywords):
         return True
     if current.service_name and previous.service_name and current.service_name != previous.service_name:
+        return True
+    if previous.utility_type and current.service_name and current.service_name != "요금감면" and not current.utility_type:
         return True
     if not set(MEDICAL_SEARCH_TERMS).intersection(current.query_keywords):
         return False
@@ -879,6 +920,7 @@ def extract_slots_rule(text: str) -> WelfareSlots:
                 data["region_sido"] = normalize_sido(m_sido.group(1))
 
     if not data["region_sigungu"]:
+        sgg_matches: list[tuple[int, int, str, Optional[str]]] = []
         for m_sgg in SIGUNGU_RE.finditer(focus_text):
             cand = m_sgg.group(1)
             if cand in SIGUNGU_STOPWORDS or cand.endswith("가구") or cand.endswith(
@@ -889,13 +931,22 @@ def extract_slots_rule(text: str) -> WelfareSlots:
                 cand = f"{cand}시"
             if cand in SUB_DISTRICTS:
                 parent_sido, parent_si = SUB_DISTRICTS[cand]
-                if not data["region_sido"]:
-                    data["region_sido"] = parent_sido
-                data["region_sigungu"] = parent_si
-                break
-            if is_valid_sigungu(cand):
-                data["region_sigungu"] = cand
-                break
+                sgg_matches.append((m_sgg.start(), m_sgg.end(), parent_si, parent_sido))
+            elif is_valid_sigungu(cand):
+                sgg_matches.append((m_sgg.start(), m_sgg.end(), cand, None))
+        if sgg_matches:
+            chosen = sgg_matches[0]
+            for nxt_m in sgg_matches[1:]:
+                gap = focus_text[chosen[1]:nxt_m[0]]
+                if len(gap) <= 25 and SELF_REPAIR_BETWEEN_RE.search(gap):
+                    chosen = nxt_m
+            data["region_sigungu"] = chosen[2]
+            if chosen[3] and not data["region_sido"]:
+                data["region_sido"] = chosen[3]
+            elif not data["region_sido"]:
+                unique_sidos = SIGUNGU_TO_SIDOS.get(chosen[2], [])
+                if len(unique_sidos) == 1:
+                    data["region_sido"] = unique_sidos[0]
 
     if age_range := birth_year_age(focus_text):
         lower, upper = age_range.before_birthday, age_range.after_birthday
@@ -914,8 +965,8 @@ def extract_slots_rule(text: str) -> WelfareSlots:
                 data["life_cycle"] = val
                 break
 
-    # 부정 표현('혼자 안 살')은 1인가구로 오탐하지 않음
-    no_alone = bool(re.search(r"혼자\s*안\s*살", focus_text))
+    # 부정 표현('혼자 안 살', '혼자 아니')은 1인가구로 오탐하지 않음
+    no_alone = bool(NO_ALONE_RE.search(focus_text))
     for kw, val in HOUSEHOLD_KEYWORDS:
         if val == "1인가구" and no_alone:
             continue
@@ -930,18 +981,15 @@ def extract_slots_rule(text: str) -> WelfareSlots:
             data["benefit_status"] = val
             break
 
-    # 주거 점유 형태 (@HOUSING)
-    for kw, val in HOUSING_KEYWORDS:
-        if kw in compact_focus:
-            data["housing_tenure"] = val
-            break
+    # 주거 점유 형태 (@HOUSING — 단어 경계·제도명/일반비교 제외)
+    data["housing_tenure"] = _extract_housing_tenure(focus_text)
 
     # 장기요양 등급·치매 진단 상태 (@GRADE)
     if any(k in compact_focus for k in ("등급신청중", "장기요양신청중")):
         data["ltc_grade"] = "신청 중"
-    elif any(k in compact_focus for k in ("등급받았", "등급있", "장기요양1등급", "장기요양2등급", "장기요양3등급", "장기요양4등급", "장기요양5등급")):
+    elif any(k in compact_focus for k in ("등급받았", "등급있", "장기요양1등급", "장기요양2등급", "장기요양3등급", "장기요양4등급", "장기요양5등급")) and not LTC_SPECULATIVE_RE.search(focus_text):
         data["ltc_grade"] = "등급 있음"
-    elif "등급없" in compact_focus:
+    elif LTC_NO_GRADE_RE.search(focus_text):
         data["ltc_grade"] = "없음"
 
     if any(k in compact_focus for k in ("치매진단받", "치매확진")):
