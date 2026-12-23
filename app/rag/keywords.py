@@ -80,7 +80,9 @@ class KeywordFocus:
         # Keep a rejected topic out even if it remains in the model's slot history.
         before = ""
         if "말고" in raw:
-            before = raw.rsplit("말고", 1)[0]
+            pre_malgo = raw.rsplit("말고", 1)[0]
+            # 직전 절/명사구만 배제 대상으로 삼고, 앞선 사용자 배경 조건(장애 등록·수급 상태 등)은 유지한다.
+            before = re.split(r"[,.\?!]|(?:있는데|는데|인데|이면|면)\s+", pre_malgo)[-1]
         correction = re.split(r"(?:이?아니라|이?아니고|제외하고|빼고)", topic)
         if len(correction) > 1:
             before += " " + " ".join(correction[:-1])
