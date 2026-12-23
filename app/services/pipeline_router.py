@@ -33,6 +33,7 @@ from app.schemas.call_state import (
     normalize_rule_code,
 )
 from app.schemas.intent import (
+    INFO_INTENTS,
     NON_SEARCH_INTENTS,
     IntentAnalysisResult,
     RouteAction,
@@ -690,17 +691,28 @@ def _commit_turn_state(
         if len(analysis.detected_services) > 1:
             state.enqueue_pending_topics(analysis.detected_services[1:], analysis.intent)
 
+    if analysis.intent in INFO_INTENTS:
+        state.last_intent = analysis.intent
+    elif analysis.intent in ("out_of_scope", "ctrl.end", "crisis_emergency"):
+        state.last_intent = None
+
     if decision.action == "ask_followup":
         state.clarify_count += 1
         state.last_missing_slots = list(analysis.missing_slots)
+        state.pending_followup_question = decision.direct_response or analysis.followup_question
+        if decision.direct_response:
+            state.last_assistant_reply = decision.direct_response
     elif decision.should_call_agent:
         state.clarify_count = 0
         state.last_missing_slots = []
+        state.pending_followup_question = None
         topic_key = analysis.slots.service_name or analysis.intent
         state.record_topic_turn(topic_key, stalled=False)
         state.record_completed_topic(analysis.intent, analysis.slots.service_name)
         if analysis.intent in ("ask.amount", "ask.eligibility"):
             state.general_amount_guided = True
+    else:
+        state.pending_followup_question = None
 
     route_code, exit_code = _map_route_and_exit(decision.action, decision.escalation_tier)
     decision.route = decision.route or route_code
@@ -751,6 +763,7 @@ def process_user_turn(
         state.sync_slot_states(prev_slots)
     state.next_turn()
     slots_before = state.compact_slots()
+    was_safety_check = bool(state.pending_safety_check)
 
     cleaned_text, pii_masked, pii_notice, early = _run_safety_gate(
         user_text, state, service.policy, request_id
@@ -764,11 +777,21 @@ def process_user_turn(
         state.last_missing_slots = []
 
     effective_prev = state.slots if state.compact_slots() else prev_slots
+    ctx_kwargs: dict = {}
+    if not was_safety_check:
+        if state.last_intent:
+            ctx_kwargs["prev_intent"] = state.last_intent
+        pending_q = state.pending_followup_question or (
+            state.last_assistant_reply if state.last_assistant_reply and "?" in state.last_assistant_reply else None
+        )
+        if pending_q:
+            ctx_kwargs["pending_followup_question"] = pending_q
     analysis = service.analyze(
         cleaned_text,
         prev_slots=effective_prev,
         slot_states=state.slot_states,
         clarify_count=state.clarify_count,
+        **ctx_kwargs,
     )
     decision = decide_route(analysis, policy=service.policy, call_state=state)
     return _commit_turn_state(
@@ -796,6 +819,7 @@ async def aprocess_user_turn(
         state.sync_slot_states(prev_slots)
     state.next_turn()
     slots_before = state.compact_slots()
+    was_safety_check = bool(state.pending_safety_check)
 
     cleaned_text, pii_masked, pii_notice, early = _run_safety_gate(
         user_text, state, service.policy, request_id
@@ -809,11 +833,21 @@ async def aprocess_user_turn(
         state.last_missing_slots = []
 
     effective_prev = state.slots if state.compact_slots() else prev_slots
+    ctx_kwargs: dict = {}
+    if not was_safety_check:
+        if state.last_intent:
+            ctx_kwargs["prev_intent"] = state.last_intent
+        pending_q = state.pending_followup_question or (
+            state.last_assistant_reply if state.last_assistant_reply and "?" in state.last_assistant_reply else None
+        )
+        if pending_q:
+            ctx_kwargs["pending_followup_question"] = pending_q
     analysis = await service.aanalyze(
         cleaned_text,
         prev_slots=effective_prev,
         slot_states=state.slot_states,
         clarify_count=state.clarify_count,
+        **ctx_kwargs,
     )
     decision = decide_route(analysis, policy=service.policy, call_state=state)
     return _commit_turn_state(
