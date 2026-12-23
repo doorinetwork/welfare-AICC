@@ -1800,7 +1800,7 @@ def test_p5_layer1_deterministic_fixes() -> None:
         IntentAnalysisResult(cleaned_text=q_malgo, intent="ask.amount", sentiment="neutral")
     )
     assert "장애" not in f_malgo.excluded and "수급자" not in f_malgo.excluded and "경증" not in f_malgo.excluded
-    assert "연금" in f_malgo.excluded
+    assert "장애인연금" in f_malgo.excluded
 
     # 6) 설계 Y: 구체 도메인 단서 보유 시 service_name 미확정 상태로 P7 검색 허용, 5종 모호성 가드는 clarify 유지
     for concrete_intent, concrete_q in (
@@ -1829,6 +1829,124 @@ def test_p5_layer1_deterministic_fixes() -> None:
     print("  [PASS] Step 2 Layer 1 + Design Y P5/context/keyword fixes")
 
 
+def test_p7_retrieval_and_evidence_gate() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from app.agents.rag_node import make_rag_node
+    from app.agents.state import TurnContext
+    from app.rag.keywords import KeywordFocus
+    from app.rag.queries import rewrite
+
+    # 1) queries.rewrite(): 상위 제도명(노인장기요양보험)일 때 하위 급여·감경 단서 보존
+    a_fac = IntentAnalysisResult(
+        cleaned_text="어머니 요양원 모시려고 하는데 장기요양 시설급여 본인부담이 얼마예요?",
+        intent="ask.amount",
+        sentiment="neutral",
+        slots=WelfareSlots(service_name="노인장기요양보험"),
+    )
+    assert "시설급여" in rewrite(a_fac)
+    a_red = IntentAnalysisResult(
+        cleaned_text="장기요양 본인부담금 깎아 주는 제도 얼마나 줄어들어요?",
+        intent="ask.amount",
+        sentiment="neutral",
+        slots=WelfareSlots(service_name="노인장기요양보험"),
+    )
+    assert "본인부담금 감경" in rewrite(a_red)
+
+    # 2) keywords.py: '말고' 복합 배제어 원형 보존(불용어 '노인' 포함 '노인일자리' 차단 + '장애인' 질의 유지)
+    f_job = KeywordFocus.from_analysis(
+        IntentAnalysisResult(
+            cleaned_text="생계급여 받고 있는데 노인일자리 말고 수급자 일자리 지원 있나요?",
+            intent="ask.eligibility",
+            sentiment="neutral",
+        )
+    )
+    assert "노인일자리" in f_job.excluded
+    hits_job = [
+        {"serv_id": "1", "serv_nm": "노인일자리 및 사회활동 지원사업", "retrieval": "hybrid", "rerank_score": 2.0},
+        {"serv_id": "2", "serv_nm": "자활근로(기초, 차상위)", "retrieval": "hybrid", "rerank_score": 0.5},
+    ]
+    ranked_job = f_job.rank_evidence(hits_job)
+    assert [h["serv_id"] for h in ranked_job] == ["2"]
+
+    f_dis = KeywordFocus.from_analysis(
+        IntentAnalysisResult(
+            cleaned_text="경증 장애 등록이 돼 있는데, 수급자면 장애인연금 말고 매달 나오는 수당이 있나요?",
+            intent="ask.amount",
+            sentiment="neutral",
+        )
+    )
+    assert "장애인연금" in f_dis.excluded and "장애인" not in f_dis.excluded
+    assert "장애인" in f_dis.enrich("중장년 장애인 수당")
+
+    # 3) rag_node.py: 광역 지자체 문서 허용, 시군구 미지정 시 기초지자체 차단, 멀티턴 직전 주제 복원, E2 게이트
+    class _StubRag:
+        def __init__(self, hits):
+            self.hits = hits
+            self.last_query = ""
+
+        def search_welfare(self, _slots, *, query: str, limit: int = 3, **_kwargs):
+            self.last_query = query
+            return list(self.hits)
+
+    async def run_rag_checks() -> None:
+        # (a) 시·도만 있을 때 광역(1토큰 region) 허용, 기초지자체(2토큰 region) 차단
+        rag_prov = _StubRag([
+            {"serv_id": "P1", "serv_nm": "희망의 집수리사업", "source": "지자체", "region": "서울특별시", "retrieval": "hybrid", "rerank_score": 2.1},
+            {"serv_id": "D1", "serv_nm": "강남구 집수리", "source": "지자체", "region": "서울특별시 강남구", "retrieval": "hybrid", "rerank_score": 3.0},
+        ])
+        a_prov = IntentAnalysisResult(
+            cleaned_text="서울 집수리 사업 있나요?",
+            intent="ask.eligibility",
+            sentiment="neutral",
+            slots=WelfareSlots(region_sido="서울특별시"),
+        )
+        d_prov = decide_route(a_prov)
+        ctx_prov = TurnContext(question=a_prov.cleaned_text, request_id="t-prov", meter=Mock(), call_state=CallState())
+        out_prov = await make_rag_node(rag_prov)({"decision": d_prov}, SimpleNamespace(context=ctx_prov))
+        assert [h["serv_id"] for h in out_prov["db_hits"]] == ["P1"]
+
+        # (b) 멀티턴 지역 보완 응답('경상남도 고성군이요.') 시 직전 질문 주제 복원 + 무관 저득점 문서 E2 차단
+        rag_e2 = _StubRag([
+            {"serv_id": "X1", "serv_nm": "대상포진 예방접종사업", "source": "지자체", "region": "경상남도 고성군", "retrieval": "hybrid", "rerank_score": 0.35, "summary": "예방접종"},
+        ])
+        a_e2 = IntentAnalysisResult(
+            cleaned_text="경상남도 고성군이요.",
+            intent="ask.eligibility",
+            sentiment="neutral",
+            slots=WelfareSlots(region_sido="경상남도", region_sigungu="고성군"),
+        )
+        d_e2 = decide_route(a_e2)
+        ctx_e2 = TurnContext(
+            question="경상남도 고성군이요.",
+            history=[("user", "어머니가 고성에 사시는데 노인 목욕비랑 이발비 지원 있나요?")],
+            request_id="t-e2",
+            meter=Mock(),
+            call_state=CallState(),
+        )
+        out_e2 = await make_rag_node(rag_e2)({"decision": d_e2}, SimpleNamespace(context=ctx_e2))
+        assert "목욕" in rag_e2.last_query
+        assert out_e2.get("retrieval_failure") == "no_evidence" and out_e2["decision"].exit_code == "E2"
+
+        # (c) 리랭커 점수가 낮아도 service_name/핵심 주제 일치(예방접종)가 있으면 과차단하지 않음
+        rag_ok = _StubRag([
+            {"serv_id": "V1", "serv_nm": "인플루엔자 국가예방접종 지원사업", "source": "중앙부처", "region": "전국", "retrieval": "hybrid", "rerank_score": -2.4},
+        ])
+        a_ok = IntentAnalysisResult(
+            cleaned_text="독감 주사 공짜로 맞으려면 어디로 알아보면 돼요?",
+            intent="ask.contact",
+            sentiment="neutral",
+            slots=WelfareSlots(service_name="독감예방접종"),
+        )
+        d_ok = decide_route(a_ok)
+        ctx_ok = TurnContext(question=a_ok.cleaned_text, request_id="t-ok", meter=Mock(), call_state=CallState())
+        out_ok = await make_rag_node(rag_ok)({"decision": d_ok}, SimpleNamespace(context=ctx_ok))
+        assert not out_ok.get("retrieval_failure") and [h["serv_id"] for h in out_ok["db_hits"]] == ["V1"]
+
+    asyncio.run(run_rag_checks())
+    print("  [PASS] Step 3 P7 retrieval scope, exclusion, rerank preservation & E2 gate")
+
+
 def main() -> None:
     print("[1] Offline unit & SSE contract tests")
     test_rule_slots_and_multiturn_merge()
@@ -1846,6 +1964,7 @@ def main() -> None:
     test_phase2_disability_benefit_and_unknown_state()
     test_safety_t3_candidate_gate()
     test_p5_layer1_deterministic_fixes()
+    test_p7_retrieval_and_evidence_gate()
 
     if "--live" in sys.argv:
         print("[2] Live Ollama SSE E2E tests")
