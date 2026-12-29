@@ -24,6 +24,9 @@ class CounselState(TypedDict, total=False):
     blocked: bool
     early_decision: RouteDecision | None
     was_safety_check: bool
+    safety_check_rule: str | None
+    safety_followup_outcome: str | None
+    p3_boundary_rule: str | None
     t3_candidate: bool
     t3_candidate_rule: str | None
     p4_error: bool
@@ -68,6 +71,9 @@ def initial_state() -> CounselState:
         "blocked": False,
         "early_decision": None,
         "was_safety_check": False,
+        "safety_check_rule": None,
+        "safety_followup_outcome": None,
+        "p3_boundary_rule": None,
         "t3_candidate": False,
         "t3_candidate_rule": None,
         "p4_error": False,
