@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -67,17 +69,111 @@ GUARANTEE_CLAIM = re.compile(
     r"(?:100%\s*(?:지급|선정|확정)|무조건\s*(?:받으실|지급|선정)|"
     r"반드시\s*(?:지급됩니다|선정됩니다|받으실\s*수\s*있)|"
     r"(?:^|[\s,.])(?:탈락입니다|자격이\s*없습니다|받으실\s*수\s*없습니다)|"
-    r"(?:확정으로\s*)?받으실\s*수\s*있습니다)"
+    r"(?:확정으로\s*)?(?<!안내)(?<!상담)(?<!도움)(?<!확인)(?:지원|지급|혜택을\s*)?받으실\s*수\s*있습니다)"
 )
 DEFINITIVE_SOFTEN_RULES = (
     (re.compile(r"탈락입니다"), "기준에 따라 대상에서 제외될 수 있습니다"),
     (re.compile(r"자격이\s*없습니다"), "일반 기준에 해당하지 않을 수 있습니다"),
     (re.compile(r"받으실\s*수\s*없습니다"), "지원이 어려울 수 있습니다"),
     (
-        re.compile(r"(?:100%\s*지급\s*확정으로\s*|무조건\s*|반드시\s*)?받으실\s*수\s*있습니다"),
-        "기준을 충족하면 지원받으실 수 있습니다",
+        re.compile(r"(?:100%\s*지급\s*확정으로\s*|무조건\s*|반드시\s*)?(?:지원|지급)받으실\s*수\s*있습니다"),
+        "기준을 충족하면 지원 대상이 될 수 있습니다",
+    ),
+    (
+        re.compile(r"(?:100%\s*지급\s*확정으로\s*|무조건\s*|반드시\s*)?(?<!안내)(?<!상담)(?<!도움)(?<!확인)받으실\s*수\s*있습니다"),
+        "기준을 충족하면 지원 대상이 될 수 있습니다",
     ),
 )
+# P9 공식 전화번호 추출·2회 반복 검증용 패턴 (3군 단위 제외 + 소수·천단위·하이픈번호 차단)
+_SHORT_PHONE_GROUP1_UNITS = (
+    r"%|퍼센트|만\s*(?:원|명|가구|건|개|호)|억\s*원|천\s*원|"
+    r"여\s*(?:명|개|곳|건|원|만|가구|세대)|"
+    r"개월|시간|가구|세대|개소|번지|유형|등급|회차|인분|병상"
+)
+_SHORT_PHONE_PARTICLE_TAIL = (
+    r"(?=$|[^가-힣]|이|가|은|는|을|를|의|에|으로|로|과|와|도|만|"
+    r"부터|까지|이상|이하|미만|초과|이내|씩|간|째|짜리|입니다|이에요|예요|이고|이며|인데|정도|가량|넘게|쯤)"
+)
+_SHORT_PHONE_GROUP2_UNITS = (
+    r"(?:원|만|천|억|세|살|년|달|주|일|분|초|회|차|매|장|명|건|개|곳|호|층|동|평|점|배)"
+    + _SHORT_PHONE_PARTICLE_TAIL
+)
+_SHORT_PHONE_GROUP3_ATTACHED_UNITS = (
+    r"(?:위|등|종|조|인)" + _SHORT_PHONE_PARTICLE_TAIL
+)
+OFFICIAL_PHONE_RE = re.compile(
+    r"(?<!\d)(?<!\d[.,])(?:"
+    r"0(?:2|[3-6][1-5])-\s?\d{3,4}-\s?\d{4}"
+    r"|0(?:2|[3-6][1-5])-120"
+    r"|1[568]\d{2}-\s?\d{4}"
+    r"|(?:107|109|110|112|119|120|121|123|126|129|132|1308|1339|1345|1350|1355|1357|1366|1388|1397|1523)"
+    r"(?![.,]\d)(?!-\d)"
+    r"(?!\s*(?:" + _SHORT_PHONE_GROUP1_UNITS + r"))"
+    r"(?!\s*" + _SHORT_PHONE_GROUP2_UNITS + r")"
+    r"(?!" + _SHORT_PHONE_GROUP3_ATTACHED_UNITS + r")"
+    r")(?!\d)"
+)
+
+
+_CRISIS_HOTLINE_DIGITS = frozenset({"109", "112", "119", "15771389"})
+_WRONG_AGENCY_PREFIX_RE = re.compile(
+    r"(?:국민연금공단|국민건강보험공단|(?:보건)?복지상담센터)\s*$"
+)
+
+
+def _replace_ungrounded_phones(
+    text: str,
+    *,
+    allowed_digits: set[str],
+    canonical_phone: str,
+) -> tuple[str, bool]:
+    """DB 공식 문의처 목록이 주어졌을 때 본문의 미근거·타기관 전화번호를 공식 번호로 교정한다."""
+    if not text or not allowed_digits or not canonical_phone:
+        return text, False
+    canon_digits = re.sub(r"\D", "", canonical_phone)
+    out_parts: list[str] = []
+    last_end = 0
+    changed = False
+    for m in OFFICIAL_PHONE_RE.finditer(text):
+        tok_digits = re.sub(r"\D", "", m.group(0))
+        if tok_digits in allowed_digits or tok_digits in _CRISIS_HOTLINE_DIGITS:
+            continue
+        prefix = text[last_end:m.start()]
+        agency_m = _WRONG_AGENCY_PREFIX_RE.search(prefix)
+        if agency_m:
+            prefix = prefix[:agency_m.start()]
+            repl = "보건복지상담센터 129" if canon_digits == "129" else f"공식 문의처 {canonical_phone}"
+        else:
+            repl = canonical_phone
+        out_parts.append(prefix)
+        out_parts.append(repl)
+        last_end = m.end()
+        changed = True
+    if not changed:
+        return text, False
+    out_parts.append(text[last_end:])
+    return "".join(out_parts), True
+
+
+def extract_official_phones(text: str) -> list[str]:
+    """텍스트에서 공식 상담·기관 전화번호를 등장 순서대로 중복 없이 추출한다."""
+    if not text:
+        return []
+    found: list[str] = []
+    seen_digits: set[str] = set()
+    for m in OFFICIAL_PHONE_RE.finditer(text):
+        tok = re.sub(r"\s*-\s*", "-", m.group(0))
+        digits = re.sub(r"\D", "", tok)
+        if digits and digits not in seen_digits:
+            seen_digits.add(digits)
+            found.append(tok)
+    return found
+
+
+def has_phone_repeat_2x(text: str) -> bool:
+    """텍스트 내 공식 전화번호 중 1개 이상이 2회 이상 반복되었는지 반환한다."""
+    counts = Counter(re.sub(r"\D", "", m.group(0)) for m in OFFICIAL_PHONE_RE.finditer(text or ""))
+    return any(c >= 2 for c in counts.values())
 UNVERIFIED_FIGURE_CLAIM = re.compile(
     r"(?:\d[\d,\.]*\s*(?:만\s*원|억\s*원)|중위소득\s*\d+\s*%|최저임금(?:의)?\s*\d+\s*%)"
 )
@@ -92,7 +188,7 @@ SOURCE_TAG = re.compile(r"\[(?:출처\s*:\s*)?([A-Z]{2,6}-?\d{3,12})\]")
 URL_RE = re.compile(r"https?://[^\s)\]]+", re.I)
 MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 MD_TABLE_SEP_RE = re.compile(r"^\s*\|?[\s:-]+\|[\s|:-]*$", re.M)
-MD_SYNTAX_RE = re.compile(r"(?:[*_`~#※]+|^\s*[-•*]\s+|^\s*\d+\.\s+|\|)", re.M)
+MD_SYNTAX_RE = re.compile(r"(?:[*_`#※]+|~~+|^\s*[-•*]\s+|^\s*\d+\.\s+|\|)", re.M)
 
 MAX_OUTPUT_CHARS = 220
 MAX_OUTPUT_SENTENCES = 3
@@ -158,6 +254,11 @@ def validate_and_sanitize_output(
     allowed_source_ids: set[str] | None = None,
     raise_on_han: bool = True,
     raise_on_forbidden_claim: bool = True,
+    preferred_phones: Sequence[str] | None = None,
+    allowed_phones: Sequence[str] | None = None,
+    ensure_phone_repeat: bool = False,
+    suffix_hints: Sequence[str] | None = None,
+    mandatory_notices: Sequence[str] | None = None,
 ) -> OutputCheckResult:
     if not isinstance(text, str) or not text.strip():
         return OutputCheckResult(text=FALLBACK_EMPTY_MSG, modified=True, warnings=["empty_output"])
@@ -240,21 +341,100 @@ def validate_and_sanitize_output(
         had_guarantee or (allowed_source_ids is None and bool(UNVERIFIED_FIGURE_CLAIM.search(cleaned)))
     ) and not has_disclaimer
 
-    # 8. 원칙 6: URL·표·마크다운·근거 태그 제거 및 2~3문장(약 220자 이내) 통합 구어체 정리
-    if needs_disclaimer:
-        body_budget = max(80, MAX_OUTPUT_CHARS - len(ELIGIBILITY_DISCLAIMER) - 1)
-        spoken = _format_spoken_output(
-            cleaned, max_chars=body_budget, max_sentences=MAX_OUTPUT_SENTENCES - 1
+    # 8. 원칙 6 단일 불변식(≤ 220자): 본문 + 필수 안내(면책·PII·공식 번호 2회 반복) + 선택 힌트 통합 예산 관리
+    pref_list = [p.strip() for p in (preferred_phones or ()) if p and p.strip()]
+    allowed_pool = [*pref_list, *(p.strip() for p in (allowed_phones or ()) if p and p.strip())]
+    allowed_phone_digits = {re.sub(r"\D", "", p) for p in allowed_pool if re.sub(r"\D", "", p)}
+    canonical_phone: str | None = None
+    if pref_list:
+        non_129_pref = [p for p in pref_list if re.sub(r"\D", "", p) != "129"]
+        canonical_phone = non_129_pref[0] if non_129_pref else pref_list[0]
+
+    # DB 공식 번호가 주어졌을 때 본문의 환각·임의 129 대체 번호를 검증된 공식 번호로 교정
+    if ensure_phone_repeat and canonical_phone and allowed_phone_digits:
+        corrected, phone_changed = _replace_ungrounded_phones(
+            cleaned,
+            allowed_digits=allowed_phone_digits,
+            canonical_phone=canonical_phone,
         )
-        if spoken:
-            spoken = f"{spoken} {ELIGIBILITY_DISCLAIMER}"
-            warnings.append("appended_eligibility_disclaimer")
-    else:
-        spoken = _format_spoken_output(cleaned)
+        if phone_changed:
+            cleaned = corrected
+            warnings.append("corrected_ungrounded_phone")
+
+    body_phones = extract_official_phones(cleaned)
+    target_phone: str | None = None
+    if ensure_phone_repeat:
+        # DB 공식 번호가 있으면 본문 내 검증된 번호를 우선 반복하고, 없으면 DB 공식 번호 -> 129 순으로 채택
+        if body_phones:
+            verified_body = (
+                [p for p in body_phones if re.sub(r"\D", "", p) in allowed_phone_digits]
+                if allowed_phone_digits
+                else body_phones
+            )
+            pool = verified_body or body_phones
+            non_129 = [p for p in pool if re.sub(r"\D", "", p) != "129"]
+            target_phone = non_129[0] if non_129 else pool[0]
+        elif canonical_phone:
+            target_phone = canonical_phone
+        else:
+            target_phone = "129"
+
+    mandatory_tail: list[str] = []
+    if needs_disclaimer:
+        if canonical_phone and re.sub(r"\D", "", canonical_phone) != "129" and "129" not in allowed_phone_digits:
+            mandatory_tail.append(ELIGIBILITY_DISCLAIMER.replace("129 심사", "담당 기관 심사"))
+        else:
+            mandatory_tail.append(ELIGIBILITY_DISCLAIMER)
+        warnings.append("appended_eligibility_disclaimer")
+    for notice in (mandatory_notices or ()):
+        n = (notice or "").strip()
+        if n and n not in cleaned and n not in mandatory_tail:
+            mandatory_tail.append(n)
+
+    # 전화번호 2회 반복 필요 시 최대 예약 길이 산정 (본문 절단 후 1회도 안 남을 경우까지 고려)
+    reserve_phone_chars = 0
+    if ensure_phone_repeat and target_phone and not has_phone_repeat_2x(cleaned):
+        reserve_phone_chars = len(f" 문의는 {target_phone}, {target_phone}번입니다.")
+
+    mandatory_tail_text = " ".join(mandatory_tail)
+    reserved = (len(mandatory_tail_text) + 1 if mandatory_tail_text else 0) + reserve_phone_chars
+    body_budget = max(60, MAX_OUTPUT_CHARS - reserved)
+    max_body_sents = max(1, MAX_OUTPUT_SENTENCES - len(mandatory_tail))
+    spoken = _format_spoken_output(cleaned, max_chars=body_budget, max_sentences=max_body_sents)
 
     if spoken != cleaned:
         warnings.append("formatted_spoken_output")
-    cleaned = spoken
+
+    assembled = spoken
+    if mandatory_tail_text:
+        assembled = f"{assembled} {mandatory_tail_text}".strip() if assembled else mandatory_tail_text
+
+    # 본문+필수안내 조립 후 실제 전화번호 2회 반복 여부 최종 확인 및 보정
+    if ensure_phone_repeat and target_phone and not has_phone_repeat_2x(assembled):
+        assembled_phones = extract_official_phones(assembled)
+        if assembled_phones:
+            non_129_a = [p for p in assembled_phones if p != "129"]
+            rep_phone = non_129_a[0] if non_129_a else assembled_phones[0]
+            phone_tail = f"번호는 {rep_phone}입니다."
+        else:
+            phone_tail = f"문의는 {target_phone}, {target_phone}번입니다."
+        if len(assembled) + 1 + len(phone_tail) > MAX_OUTPUT_CHARS:
+            trim_budget = max(40, MAX_OUTPUT_CHARS - len(phone_tail) - 1)
+            assembled = _format_spoken_output(assembled, max_chars=trim_budget, max_sentences=MAX_OUTPUT_SENTENCES)
+            if ensure_phone_repeat and not extract_official_phones(assembled) and phone_tail.startswith("번호는 "):
+                phone_tail = f"문의는 {target_phone}, {target_phone}번입니다."
+                trim_budget = max(40, MAX_OUTPUT_CHARS - len(phone_tail) - 1)
+                assembled = _format_spoken_output(assembled, max_chars=trim_budget, max_sentences=MAX_OUTPUT_SENTENCES)
+        assembled = f"{assembled} {phone_tail}".strip()
+        warnings.append("appended_phone_repeat_2x")
+
+    # 선택 힌트(coexisting_local_hint 등)는 220자 불변식 내에 들어갈 때만 부착
+    for hint in (suffix_hints or ()):
+        h = (hint or "").strip()
+        if h and h not in assembled and len(assembled) + 1 + len(h) <= MAX_OUTPUT_CHARS:
+            assembled = f"{assembled} {h}"
+
+    cleaned = assembled
 
     if not cleaned:
         return OutputCheckResult(
