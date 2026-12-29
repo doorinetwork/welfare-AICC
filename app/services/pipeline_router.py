@@ -22,6 +22,8 @@ from app.guardrails.input_guard import (
     assess_tier2_rule,
     check_security_only,
     detect_p3_boundary_rule,
+    detect_r2_abuse_cue,
+    detect_r3_survival_cue,
     evaluate_safety_followup,
     has_despair_cue,
     is_direct_agent_request,
@@ -292,7 +294,13 @@ def decide_route(
         call_state.crisis_flag = analysis.crisis_flag
     if analysis.crisis_flag == "clear_crisis" or analysis.intent == "crisis_emergency":
         norm_crisis = normalize_rule_code(analysis.crisis_rule)
-        rule = norm_crisis if norm_crisis in ("R1", "R2", "R3") else "R1"  # type: ignore[assignment]
+        rule: EscalationRule = norm_crisis if norm_crisis in ("R1", "R2", "R3") else "R1"  # type: ignore[assignment]
+        # P4가 clear_crisis로 잡았으나 crisis_rule을 누락하거나 기본값 R1로 둔 경우, 발화 단서로 R2/R3 긴급번호 정합 보정
+        if (norm_crisis not in ("R2", "R3")) and not has_despair_cue(analysis.cleaned_text):
+            if p3_boundary_rule == "R2" or detect_r2_abuse_cue(analysis.cleaned_text):
+                rule = "R2"
+            elif p3_boundary_rule == "R3" or detect_r3_survival_cue(analysis.cleaned_text):
+                rule = "R3"
         boundary_tag = p3_boundary_rule if p3_boundary_rule in ("R2", "R3") and rule == "R1" else None
         summary = None
         if call_state is not None:
