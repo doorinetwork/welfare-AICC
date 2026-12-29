@@ -13,8 +13,6 @@ import re
 from collections.abc import Sequence
 from typing import Optional
 
-import httpx
-
 from app.guardrails.input_guard import (
     SAFETY_CHECK_MESSAGES,
     SAFETY_CHECK_MSG,
@@ -49,7 +47,7 @@ from app.schemas.intent import (
     WelfareSlots,
     load_intent_policy,
 )
-from app.services.intent_service import IntentService
+from app.services.intent_service import P4_RECOVERABLE_ERRORS, IntentService
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -1140,7 +1138,7 @@ def process_user_turn(
             clarify_count=state.clarify_count,
             **ctx_kwargs,
         )
-    except (httpx.TimeoutException, httpx.HTTPError) as exc:
+    except P4_RECOVERABLE_ERRORS as exc:
         if not t3_candidate and not p3_boundary_rule:
             raise
         logger.warning(
@@ -1235,7 +1233,7 @@ async def aprocess_user_turn(
             clarify_count=state.clarify_count,
             **ctx_kwargs,
         )
-    except (httpx.TimeoutException, httpx.HTTPError) as exc:
+    except P4_RECOVERABLE_ERRORS as exc:
         if not t3_candidate and not p3_boundary_rule:
             raise
         logger.warning(
