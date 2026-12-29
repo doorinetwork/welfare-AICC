@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +19,7 @@ from langgraph.runtime import Runtime
 
 from app.agents.state import CounselState, TurnContext
 from app.guardrails import GuardrailError
+from app.guardrails.output_guard import extract_official_phones
 from app.rag.debug import record_payload
 from app.schemas.conversations import ConversationTopic
 from app.schemas.intent import IntentAnalysisResult, extract_search_topic_keywords
@@ -95,8 +97,67 @@ def make_output_node(
         effective_prompt = state.get("effective_system_prompt") or ""
         output_warnings: list[str] = []
 
+        hits = state.get("db_hits") or []
+        compact_raw = "".join(raw_answer.split())
+        req_program = "".join((decision.analysis.slots.service_name or "").split())
+        _GENERIC_NM_TOKENS = frozenset({"지원", "사업", "서비스", "급여", "이용", "제도", "대상", "노인", "사회활동"})
+        mentioned_hits: list[dict[str, Any]] = []
+        other_hits: list[dict[str, Any]] = []
+        for hit in hits:
+            name = (hit.get("serv_nm") or "").strip()
+            compact_name = "".join(name.split())
+            tokens = [
+                t for t in name.replace("·", " ").replace("(", " ").replace(")", " ").split()
+                if len(t) >= 2 and t not in _GENERIC_NM_TOKENS
+            ]
+            benefit_text = str(hit.get("benefit") or "")
+            sub_names = [
+                sub.strip()
+                for sub in re.findall(r"\(([가-힣]{3,16})\)", benefit_text)
+                if sub.strip() not in _GENERIC_NM_TOKENS
+            ]
+            is_mentioned = bool(
+                (compact_name and compact_name in compact_raw)
+                or (req_program and compact_name and req_program in compact_name)
+                or any(tok in compact_raw for tok in tokens)
+                or any(sub in compact_raw for sub in sub_names)
+                or ("주택연금" in compact_raw and "주택담보노후연금" in compact_name)
+                or ("문화누리" in compact_raw and "통합문화이용권" in compact_name)
+            )
+            (mentioned_hits if is_mentioned else other_hits).append(hit)
+        mentioned_phones: list[str] = []
+        all_hit_phones: list[str] = []
+        for bucket, is_m in ((mentioned_hits, True), (other_hits, False)):
+            for hit in bucket:
+                for field in ("contact", "apply_guide"):
+                    for phone in extract_official_phones(str(hit.get(field) or "")):
+                        if phone not in all_hit_phones:
+                            all_hit_phones.append(phone)
+                        if is_m and phone not in mentioned_phones:
+                            mentioned_phones.append(phone)
+        preferred_phones = mentioned_phones or all_hit_phones
+        allowed_phones = all_hit_phones or None
+        ensure_phone_repeat = bool(
+            hits
+            or state.get("retrieval_failure")
+            or decision.action.startswith("proceed_rag_")
+            or extract_official_phones(raw_answer)
+        )
+        suffix_hints = [
+            h for h in (decision.coexisting_local_hint, decision.proactive_resume_hint) if h
+        ]
+        mandatory_notices = [decision.pii_notice] if decision.pii_notice else []
+
         try:
-            checked = finalize_assistant_output(raw_answer, allowed_source_ids=allowed_source_ids)
+            checked = finalize_assistant_output(
+                raw_answer,
+                allowed_source_ids=allowed_source_ids,
+                preferred_phones=preferred_phones,
+                allowed_phones=allowed_phones,
+                ensure_phone_repeat=ensure_phone_repeat,
+                suffix_hints=suffix_hints,
+                mandatory_notices=mandatory_notices,
+            )
             if checked.needs_regeneration:
                 logger.info(
                     "P9 금지 단정어 검출 → 1회 교정 재생성 request_id=%s warnings=%s",
@@ -119,7 +180,15 @@ def make_output_node(
                         regen = await model_factory().ainvoke(regen_messages)
                     regen_text = str(getattr(regen, "text", "") or getattr(regen, "content", "")).strip()
                     if regen_text:
-                        rechecked = finalize_assistant_output(regen_text, allowed_source_ids=allowed_source_ids)
+                        rechecked = finalize_assistant_output(
+                            regen_text,
+                            allowed_source_ids=allowed_source_ids,
+                            preferred_phones=preferred_phones,
+                            allowed_phones=allowed_phones,
+                            ensure_phone_repeat=ensure_phone_repeat,
+                            suffix_hints=suffix_hints,
+                            mandatory_notices=mandatory_notices,
+                        )
                         if not rechecked.needs_regeneration:
                             checked = rechecked
                             checked.warnings.append("p9_regenerated_once")
@@ -130,14 +199,6 @@ def make_output_node(
             output_warnings = checked.warnings
             if retrieval_failure := state.get("retrieval_failure"):
                 output_warnings.append(retrieval_failure)
-            if decision.coexisting_local_hint and decision.coexisting_local_hint not in final_answer:
-                if len(final_answer) + len(decision.coexisting_local_hint) + 1 <= 260:
-                    final_answer = f"{final_answer} {decision.coexisting_local_hint}"
-            if decision.proactive_resume_hint and decision.proactive_resume_hint not in final_answer:
-                if len(final_answer) + len(decision.proactive_resume_hint) + 1 <= 270:
-                    final_answer = f"{final_answer} {decision.proactive_resume_hint}"
-            if decision.pii_notice and decision.pii_notice not in final_answer:
-                final_answer = f"{final_answer} {decision.pii_notice}"
 
             if retrieval_failure:
                 writer({"type": "delta", "text": final_answer})

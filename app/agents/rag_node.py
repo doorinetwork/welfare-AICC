@@ -16,7 +16,7 @@ from app.rag.queries import expand, rewrite
 from app.services.welfares import WelfareService
 
 logger = logging.getLogger("uvicorn.error")
-NO_EVIDENCE_ANSWER = "자료에서 확인하기 어렵습니다. 보건복지상담센터 129에 문의해 주세요."
+NO_EVIDENCE_ANSWER = "자료에서 확인하기 어렵습니다. 보건복지상담센터 129로 문의해 주세요. 번호는 129입니다."
 E2_NO_MATCH_RERANK_THRESHOLD = 1.0
 _E2_SPEAKER_NOISE = frozenset({
     "아버지", "어머니", "엄니", "엄마", "아빠", "할머니", "할아버지", "부모", "부모님",

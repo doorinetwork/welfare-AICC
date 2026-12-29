@@ -13,6 +13,7 @@ from langgraph.runtime import Runtime
 
 from app.agents.state import CounselState, TurnContext
 from app.guardrails import GuardrailError
+from app.guardrails.input_guard import detect_p3_boundary_rule
 from app.rag.debug import record_payload
 from app.schemas.call_state import CallState
 from app.schemas.intent import birth_year_age_question
@@ -35,10 +36,11 @@ def make_guard_node(intent_service: IntentService):
         call_state.next_turn()
         slots_before = call_state.compact_slots()
         was_safety_check = bool(call_state.pending_safety_check)
+        safety_check_rule = call_state.pending_safety_rule if was_safety_check else None
         record_payload("raw_input", "received", text=ctx.question)
 
         try:
-            cleaned_text, pii_masked, pii_notice, early = _run_safety_gate(
+            cleaned_text, pii_masked, pii_notice, early, followup_outcome = _run_safety_gate(
                 ctx.question,
                 call_state,
                 intent_service.policy,
@@ -95,12 +97,16 @@ def make_guard_node(intent_service: IntentService):
                 call_state.last_missing_slots = []
 
         t3_rule = detect_t3_candidate_rule(cleaned_text, call_state, intent_service.policy)
+        p3_boundary_rule = None if was_safety_check else detect_p3_boundary_rule(cleaned_text)
         return {
             "cleaned_text": cleaned_text,
             "pii_masked": pii_masked,
             "pii_notice": pii_notice,
             "slots_before": slots_before,
             "was_safety_check": was_safety_check,
+            "safety_check_rule": safety_check_rule,
+            "safety_followup_outcome": followup_outcome,
+            "p3_boundary_rule": p3_boundary_rule,
             "t3_candidate": t3_rule is not None,
             "t3_candidate_rule": t3_rule,
             "p4_error": False,

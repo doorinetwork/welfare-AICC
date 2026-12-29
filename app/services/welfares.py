@@ -40,7 +40,10 @@ SEARCH_STOPWORDS = frozenset({
 })
 
 
-# detail 컬럼의 리스트 문자열에서 핵심 연락처·신청처 텍스트만 추출
+# detail 컬럼의 리스트 문자열에서 전화번호·핵심 연락처만 정제 추출 (첨부파일 URL 제외)
+_DETAIL_PHONE_RE = re.compile(r"(?:0(?:2|[3-6][1-5])-\d{3,4}-\d{4}|1[568]\d{2}-\d{4}|(?<!\d)(?:120|129|132|1339|1355|1388|1397|1523)(?!\d))")
+
+
 def _extract_detail_contact(raw_detail: str | None) -> str:
     if not raw_detail or raw_detail == "[]":
         return ""
@@ -50,14 +53,23 @@ def _extract_detail_contact(raw_detail: str | None) -> str:
         return ""
     if not isinstance(parsed, list):
         return ""
-    snippets: list[str] = []
-    for item in parsed[:3]:
+    phone_snippets: list[str] = []
+    fallback_snippets: list[str] = []
+    for item in parsed[:8]:
         if isinstance(item, dict):
             for k, v in item.items():
+                key = str(k).strip()
                 val = str(v).strip()
-                if val:
-                    snippets.append(f"{k}: {val}")
-    return " / ".join(snippets)[:180]
+                if not val or val.startswith(("http://", "https://")) or key.lower().endswith((".pdf", ".hwp", ".hwpx", ".doc", ".docx")):
+                    continue
+                entry = f"{key}: {val}"
+                if _DETAIL_PHONE_RE.search(val):
+                    if entry not in phone_snippets:
+                        phone_snippets.append(entry)
+                elif len(fallback_snippets) < 2 and entry not in fallback_snippets:
+                    fallback_snippets.append(entry)
+    chosen = phone_snippets[:4] if phone_snippets else fallback_snippets[:2]
+    return " / ".join(chosen)[:220]
 
 
 # 슬롯과 질의에서 DB 매칭용 핵심 검색 토큰 추출
@@ -133,16 +145,28 @@ class WelfareService:
             hits = self.hybrid.search(slots, query=query, limit=limit, expansions=expansions)
             if hits is not None:
                 if hits:
+                    central_ids = [hit["serv_id"] for hit in hits if hit["source"] == "중앙부처"]
+                    regional_ids = [hit["serv_id"] for hit in hits if hit["source"] == "지자체"]
                     urls = {}
                     try:
-                        urls = self.repo.policy_urls(
-                            [hit["serv_id"] for hit in hits if hit["source"] == "중앙부처"],
-                            [hit["serv_id"] for hit in hits if hit["source"] == "지자체"],
-                        )
+                        urls = self.repo.policy_urls(central_ids, regional_ids)
                     except ServiceError as exc:
                         record("policy_url_lookup", "failed", error=type(exc).__name__)
+                    contacts = {}
+                    if hasattr(self.repo, "policy_contacts"):
+                        try:
+                            contacts = self.repo.policy_contacts(central_ids, regional_ids)
+                        except ServiceError as exc:
+                            record("policy_contact_lookup", "failed", error=type(exc).__name__)
                     for hit in hits:
-                        hit["url"] = urls.get((hit["source"], hit["serv_id"]))
+                        key = (hit["source"], hit["serv_id"])
+                        hit["url"] = urls.get(key)
+                        rprs, raw_detail = contacts.get(key, (None, None))
+                        detail_contact = _extract_detail_contact(raw_detail)
+                        if not hit.get("contact"):
+                            hit["contact"] = rprs or detail_contact or None
+                        elif detail_contact and _DETAIL_PHONE_RE.search(detail_contact) and not _DETAIL_PHONE_RE.search(str(hit["contact"])):
+                            hit["contact"] = f"{hit['contact']} ({detail_contact})"
                 return hits
 
         try:
@@ -271,26 +295,29 @@ class WelfareService:
             "score": int(r["score"] or 0),
         }
 
-    # 검색 결과를 에이전트 프롬프트에 주입할 간결한 근거 텍스트로 포맷
+    # 검색 결과를 에이전트 프롬프트에 주입할 구조화 근거 텍스트로 포맷 (공식 문의처 최상단 명시·원문 분리)
     @staticmethod
     def format_welfare_context(hits: list[dict[str, Any]]) -> str:
         if not hits:
             return ""
-        blocks: list[str] = ["[PostgreSQL 복지 DB 조회 결과 — 이 근거를 최우선으로 답변하세요]"]
+        blocks: list[str] = [
+            "[복지 DB 공식 근거 — 아래 명시된 공식 문의처 번호·금액·자격·제외 조건 원문 그대로만 답변하세요]"
+        ]
         for idx, h in enumerate(hits, 1):
+            contact = (h.get("contact") or "").strip()
+            contact_tag = f" | 공식 문의처: {contact}" if contact else ""
             lines = [
-                f"{idx}. [{h['source']}] {h['serv_nm']} (ID: {h['serv_id']} | 지역: {h['region']} | 기관: {h['org']})",
-                f"   - 요약: {h['summary']}",
+                f"{idx}. [{h['source']}] {h['serv_nm']} (지역: {h['region']} | 기관: {h['org']}{contact_tag})",
             ]
+            if h.get("summary"):
+                lines.append(f"   - 개요: {h['summary']}")
             if h.get("target_detail"):
-                lines.append(f"   - 대상: {h['target_detail']}")
+                lines.append(f"   - 대상·제외 조건(원문): {h['target_detail']}")
             if h.get("criteria"):
-                lines.append(f"   - 선정기준: {h['criteria']}")
+                lines.append(f"   - 선정기준(원문): {h['criteria']}")
             if h.get("benefit"):
-                lines.append(f"   - 지원내용: {h['benefit']}")
+                lines.append(f"   - 지원금액·내용(원문): {h['benefit']}")
             if h.get("apply_guide"):
-                lines.append(f"   - 신청/절차: {h['apply_guide']}")
-            if h.get("contact"):
-                lines.append(f"   - 문의처: {h['contact']}")
+                lines.append(f"   - 신청·절차: {h['apply_guide']}")
             blocks.append("\n".join(lines))
         return "\n\n".join(blocks)

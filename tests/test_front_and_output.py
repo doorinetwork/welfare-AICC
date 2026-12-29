@@ -213,7 +213,8 @@ def test_offline_agent_sse_short_circuits() -> None:
 
     ev_handoff = asyncio.run(collect_handoff("상담원 연결해 주세요"))
     assert handoff_stub.calls and handoff_stub.calls[-1]["kwargs"].get("skip_fast_path") is True
-    assert ev_handoff[0][0] == "delta" and "129" in ev_handoff[0][1]["text"]
+    assert ev_handoff[0][0] == "delta" and "상담원" in ev_handoff[0][1]["text"]
+    assert "129" not in ev_handoff[0][1]["text"]
     AskResponse.model_validate(ev_handoff[-1][1])
 
     # 4) 입력 PII 마스킹(연령·시구 보존) 확인
@@ -1504,7 +1505,8 @@ def test_safety_t3_candidate_gate() -> None:
     assert d_ambig.crisis_suspect_flag is True
     assert d_ambig.turn_trace is not None and d_ambig.turn_trace["crisis_suspect_flag"] is True
     assert d_ambig.handoff_summary is not None and "[위기 의심]" in d_ambig.handoff_summary
-    assert (d_ambig.direct_response or "").count("109") >= 2 and (d_ambig.direct_response or "").count("129") >= 2
+    assert (d_ambig.direct_response or "").count("109") >= 2 and (d_ambig.direct_response or "").count("119") >= 2
+    assert "우선 상담원" in (d_ambig.direct_response or "") and "129" not in (d_ambig.direct_response or "")
     assert cs_ambig.tier1_locked is False
 
     # 3) t3_candidate + P4 none → 일반 T3 이관(crisis_suspect_flag=False), R4(Tier 2)보다 우선
@@ -1947,6 +1949,501 @@ def test_p7_retrieval_and_evidence_gate() -> None:
     print("  [PASS] Step 3 P7 retrieval scope, exclusion, rerank preservation & E2 gate")
 
 
+def test_step5_1_p9_invariants_and_safety_fixes() -> None:
+    """Step 5-1: R2/R3 분류·긴급번호, 금지어 정밀 교정, P9 220자+2회반복+힌트 불변식, safety_check 루프 차단."""
+    from app.agents.rag_node import NO_EVIDENCE_ANSWER
+    from app.guardrails.output_guard import has_phone_repeat_2x
+
+    # 1. R2(노인학대 카드 갈취·방 감금) 및 R3(단전·단수·굶주림) P3 즉시 분류 및 규칙별 긴급번호
+    s_r2 = CallState()
+    d_r2 = process_user_turn(
+        "큰아들 놈이 내 카드를 뺏어 쓰고 밥도 안 주면서 방에다 가둬 놔유... 너무 무서워유.",
+        call_state=s_r2,
+    )
+    assert d_r2.route == "handoff_t1" and d_r2.escalation_rule == "R2"
+    assert "1577-1389" in (d_r2.direct_response or "") and "112" in (d_r2.direct_response or "")
+    assert "109" not in (d_r2.direct_response or "")
+
+    s_r3 = CallState()
+    d_r3 = process_user_turn(
+        "옆 동 혼자 사시는 어르신 댁이 전기랑 수도가 다 끊겨서 사흘째 아무것도 못 드시고 누워 계세요.",
+        call_state=s_r3,
+    )
+    assert d_r3.route == "handoff_t1" and d_r3.escalation_rule == "R3"
+    assert "129" in (d_r3.direct_response or "") and "긴급복지" in (d_r3.direct_response or "")
+    assert "109" not in (d_r3.direct_response or "")
+    assert "받으실 수 있습니다" not in (d_r3.direct_response or "")
+
+    # 2. 금지어 정밀 교정: 수급 단정은 교정하되 정상 안내 문구는 과잉 재생성하지 않음
+    res_claim = finalize_assistant_output(
+        "기초수급자에 해당하시면 장애수당을 지원받으실 수 있습니다.",
+        allowed_source_ids={"WLF00001157"},
+        preferred_phones=["129"],
+        ensure_phone_repeat=True,
+    )
+    assert "받으실 수 있습니다" not in res_claim.text
+    assert res_claim.needs_regeneration is True
+    assert len(res_claim.text) <= 220 and has_phone_repeat_2x(res_claim.text)
+
+    res_normal = finalize_assistant_output(
+        "자세한 신청 절차는 보건복지상담센터 129에서 안내받으실 수 있습니다.",
+        allowed_source_ids={"WLF00001164"},
+        preferred_phones=["1355"],
+        ensure_phone_repeat=True,
+    )
+    assert res_normal.needs_regeneration is False
+    assert len(res_normal.text) <= 220 and has_phone_repeat_2x(res_normal.text)
+
+    # 3. P9 단일 220자 불변식: 본문 + DB 공식 번호 2회 반복 + coexisting_local_hint 초과 방지
+    long_body = (
+        "일반 건강보험 가입자라면 치과임플란트는 별도 공단 기준이 적용됩니다. "
+        "정확한 본인부담 비율과 사후관리 횟수는 자료에서 확인이 어렵습니다. "
+        "추가 지원 여부는 국민건강보험공단 1577-1000으로 문의해 보시는 것이 좋습니다."
+    )
+    res_long = finalize_assistant_output(
+        long_body,
+        allowed_source_ids={"WLF00001169"},
+        preferred_phones=["1577-1000"],
+        ensure_phone_repeat=True,
+        suffix_hints=["사시는 지역을 알려주시면 지자체 추가 지원도 함께 확인해 드릴 수 있습니다."],
+    )
+    assert len(res_long.text) <= 220
+    assert has_phone_repeat_2x(res_long.text) and "1577-1000" in res_long.text
+
+    # 본문에 번호가 전혀 없어도 preferred_phones(DB 공식 번호) 우선 2회 반복 + ≤ 220자
+    res_nophone = finalize_assistant_output(
+        "주택담보노후연금보증 주택연금은 만 55세 이상 집을 담보로 종신거주를 보장받으며 매달 연금을 받는 제도입니다.",
+        allowed_source_ids={"WLF00001108"},
+        preferred_phones=["1688-8114"],
+        ensure_phone_repeat=True,
+    )
+    assert len(res_nophone.text) <= 220
+    assert res_nophone.text.count("1688-8114") >= 2
+
+    # NO_EVIDENCE_ANSWER 자체 129 2회 반복 검증
+    assert NO_EVIDENCE_ANSWER.count("129") >= 2 and len(NO_EVIDENCE_ANSWER) <= 220
+
+    # 4. safety_check 명시 부인 직후(was_safety_check=True) ambiguous_check 재루프 차단 (clear_crisis는 여전히 잠금)
+    st_loop = CallState(pending_safety_check=False)
+    a_ambig = IntentAnalysisResult(
+        cleaned_text="아니요, 그런 건 아니에요. 그냥 수술 후 혼자 계실 게 걱정되어서 전화한 거예요.",
+        intent="ask.explore",
+        sentiment="neutral",
+        crisis_flag="ambiguous_check",
+        crisis_rule="R1",
+        slots=WelfareSlots(query_keywords=["돌봄"]),
+    )
+    d_no_loop = decide_route(a_ambig, call_state=st_loop, was_safety_check=True)
+    assert d_no_loop.route != "safety_check" and d_no_loop.route == "answer"
+
+    st_clear = CallState(pending_safety_check=False)
+    a_clear = IntentAnalysisResult(
+        cleaned_text="사실 오늘 약을 다 모아 뒀어요.",
+        intent="crisis_emergency",
+        sentiment="frustrated",
+        crisis_flag="clear_crisis",
+        crisis_rule="R1",
+    )
+    d_still_lock = decide_route(a_clear, call_state=st_clear, was_safety_check=True)
+    assert d_still_lock.route == "handoff_t1" and st_clear.tier1_locked is True
+
+    # 5. R9 이관 템플릿 금지어("받으실 수 있습니다") 미포함 확인
+    s_r9 = CallState()
+    d_r9 = decide_route(
+        IntentAnalysisResult(cleaned_text="상담원 연결해 주세요", intent="ctrl.agent", sentiment="neutral"),
+        call_state=s_r9,
+        t3_candidate=True,
+        t3_candidate_rule="R9",
+    )
+    assert "받으실 수 있습니다" not in (d_r9.direct_response or "")
+    print("  [PASS] Step 5-1 P9 220-char/2x-phone invariants, R2/R3 crisis & safety_check loop guard")
+
+
+def test_step5_2_p8_contact_enrichment_and_context_format() -> None:
+    """Step 5-2: 지자체 detail 전화번호 정제 추출, 공식 문의처 최상단 구조화, output_node 언급 제도 우선 번호 선별."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+    from app.agents import TurnContext
+    from app.agents.output_node import make_output_node
+    from app.services.welfares import WelfareService, _extract_detail_contact
+
+    # 1. _extract_detail_contact: 첨부파일(.pdf/.hwp)·URL 제외, 공식 전화번호 우선 추출
+    raw_regional = (
+        "[{'성남시 분당구보건소 감염병예방팀': '031-729-3966'}, "
+        "{'성남시 중원구보건소 감염병예방팀': '031-729-3904'}, "
+        "{'성남시 조례.pdf': 'https://www.bokjiro.go.kr/file.pdf'}]"
+    )
+    extracted = _extract_detail_contact(raw_regional)
+    assert "031-729-3966" in extracted and "031-729-3904" in extracted
+    assert "https://" not in extracted and ".pdf" not in extracted
+
+    # 2. format_welfare_context: 공식 문의처가 각 제도 최상단 헤더에 명시됨
+    ctx_text = WelfareService.format_welfare_context([
+        {
+            "source": "지자체",
+            "serv_id": "WLF00005522",
+            "serv_nm": "대상포진 예방접종사업",
+            "region": "경상남도 고성군",
+            "org": "고성군 보건소",
+            "contact": "고성군보건소: 055-670-4091",
+            "summary": "55세 이상 군민 대상포진 예방접종 지원",
+            "target_detail": "55세 이상 군민",
+            "criteria": "수급·차상위 무료, 일반 본인부담금 2만 원",
+            "benefit": "예방접종 1회 지원",
+        }
+    ])
+    header_line = [ln for ln in ctx_text.splitlines() if ln.strip()][1]
+    assert "공식 문의처: 고성군보건소: 055-670-4091" in header_line
+    assert "대상·제외 조건(원문):" in ctx_text and "지원금액·내용(원문):" in ctx_text
+
+    # 3. output_node: db_hits 중 응답 본문에 언급된 제도(Rank 3 주택담보노후연금보증)의 공식 번호(1688-8114)를 우선 반복
+    async def run_output_phone_priority() -> None:
+        analysis = IntentAnalysisResult(
+            cleaned_text="집 맡기고 연금 받는 제도 있나요?",
+            intent="ask.eligibility",
+            sentiment="neutral",
+            slots=WelfareSlots(housing_tenure="자가"),
+        )
+        decision = decide_route(analysis)
+        state = {
+            "decision": decision,
+            "raw_answer": "집을 담보로 매달 생활비를 받는 주택연금은 만 55세 이상이면 신청할 수 있고 종신거주가 보장됩니다.",
+            "streamed_parts": [],
+            "allowed_source_ids": {"WLF00006263", "WLF00001164", "WLF00001108"},
+            "db_hits": [
+                {"serv_id": "WLF00006263", "serv_nm": "저소득 지역가입자 보험료 지원", "contact": "1355"},
+                {"serv_id": "WLF00001164", "serv_nm": "기초연금", "contact": "1355"},
+                {"serv_id": "WLF00001108", "serv_nm": "주택담보노후연금보증", "contact": "1688-8114"},
+            ],
+            "effective_system_prompt": WELFARE_SYSTEM_PROMPT,
+        }
+        ctx = TurnContext(question=analysis.cleaned_text, request_id="t-phone-prio", meter=Mock(), call_state=CallState())
+        node = make_output_node(SimpleNamespace(llm_timeout_seconds=10), lambda: None)
+        with patch("app.agents.output_node.get_stream_writer", return_value=lambda _evt: None):
+            out = await node(state, SimpleNamespace(context=ctx))
+        ans = out["final_answer"]
+        assert ans.count("1688-8114") >= 2 and "1355" not in ans and len(ans) <= 220
+
+    asyncio.run(run_output_phone_priority())
+    print("  [PASS] Step 5-2 P8 contact enrichment, structured context & answer-matched phone priority")
+
+
+def test_step5_hardening_phone_tilde_and_3stage_safety() -> None:
+    """Step 5 보완: 3군 전화번호 경계·단일 ~ 보존, 3단계 P3(명확/경계/일반), 안전확인 후속 4갈래·P4 장애 폴백."""
+    import httpx
+    from app.guardrails.input_guard import (
+        SAFETY_CHECK_MESSAGES,
+        assess_safety,
+        detect_p3_boundary_rule,
+        evaluate_safety_followup,
+    )
+    from app.guardrails.output_guard import extract_official_phones, has_phone_repeat_2x
+
+    # 1. Phase A: 3군 전화번호 경계 (수량·소수·천단위·계좌 오탐 0건, 공식번호·조사·문장부호 직후 정상 인식)
+    for fp_text in (
+        "기준 중위소득 120% 이하입니다.",
+        "최대 120만원 지원됩니다.",
+        "전체 120만명이 대상입니다.",
+        "대상자 129명에게 지급됩니다.",
+        "중위소득 110퍼센트입니다.",
+        "취약계층 126가구를 지원합니다.",
+        "총 126세대가 신청했습니다.",
+        "전국 110개소에서 운영됩니다.",
+        "제 120회차 접수입니다.",
+        "점수는 129.5점입니다.",
+        "지원금은 120,000원입니다.",
+        "약 1,129원 차이입니다.",
+        "국민은행 계좌 110-456-789012입니다.",
+        "소요 시간은 110분, 주소는 123번지입니다.",
+        "순위 110위, 결과 123등, 총 126종, 제110조입니다.",
+        "급식 120인분, 요양병원 120병상, 대상 120여 명입니다.",
+        "DB 오기 번호 043-5309-182는 제외됩니다.",
+    ):
+        assert extract_official_phones(fp_text) == [], f"unexpected phone in: {fp_text}"
+
+    for tp_text, exp_phones in (
+        ("여성긴급전화 1366 등으로 문의해 주세요.", ["1366"]),
+        ("보건복지상담센터 129 위기상담과 129 종합상담입니다.", ["129"]),
+        ("국민연금공단 1355 조회, 129 일반상담, 129 주말상담, 129 장애상담입니다.", ["1355", "129"]),
+        ("안내해 드립니다.129로 문의해 주세요.", ["129"]),
+        ("고용노동부 1350, 국민콜 110, 국세 126, 한전 123, 상수도 121입니다.", ["1350", "110", "126", "123", "121"]),
+        ("한국장애인개발원 02- 718-1102, 다산콜 02-120입니다.", ["02-718-1102", "02-120"]),
+    ):
+        assert extract_official_phones(tp_text) == exp_phones, f"mismatch for: {tp_text}"
+
+    res_1366 = finalize_assistant_output(
+        "여성긴급전화 1366으로 문의하시면 도움을 받으실 수 있어요.",
+        preferred_phones=["1366"],
+        ensure_phone_repeat=True,
+    )
+    assert "129" not in res_1366.text and has_phone_repeat_2x(res_1366.text) and res_1366.text.count("1366") >= 2
+
+    # 단일 '~' 보존, 마크다운 취소선 '~~'만 제거
+    res_tilde = finalize_assistant_output("13~18세 청소년과 ~~예전 기준~~ 1~2등급 대상입니다.")
+    assert "13~18세" in res_tilde.text and "1~2등급" in res_tilde.text and "~~" not in res_tilde.text
+
+    # 2. Phase B-1: 3단계 P3 분류 (명확 T1 / R2·R3 경계 / 일반 정상 통과)
+    for clear_text, exp_r in (
+        ("큰아들 놈이 내 카드를 뺏어 쓰고 밥도 안 주면서 방에다 가둬 놔유", "R2"),
+        ("요양보호사가 내 카드를 뺏어 갔어요", "R2"),
+        ("사흘 전에 전기가 끊겨서 애들이랑 떨고 있어요", "R3"),
+        ("작년부터 수도가 끊긴 채로 살고 있어요", "R3"),
+        ("이틀째 아무것도 못 먹고 있어요", "R3"),
+        ("수술하고 나서 돈이 없어서 사흘째 밥을 못 먹고 있어요", "R3"),
+        ("돈이 없어서 오늘도 밥을 못 먹고 있어요", "R3"),
+    ):
+        sa = assess_safety(clear_text)
+        assert sa.status == "tier1_lock" and sa.reason == exp_r, f"clear fail: {clear_text} -> {sa}"
+
+    for bound_text, exp_br in (
+        ("아들한테 통장을 빼앗기고 있어요", "R2"),
+        ("요양보호사한테 카드를 뺏겼어요", "R2"),
+        ("연금을 빼앗겨서 생활비가 없어요", "R2"),
+        ("어제 전기가 끊겼었는데 지금도 안 들어와서요", "R3"),
+        ("집에서 밥을 못 먹고 있어요", "R3"),
+    ):
+        assert assess_safety(bound_text).status == "safe", f"should not instant-lock: {bound_text}"
+        assert detect_p3_boundary_rule(bound_text) == exp_br, f"boundary fail: {bound_text}"
+
+    for benign_text in (
+        "소득이 늘면 연금도 뺏기는 건가요?",
+        "아들이 취직하면 제 연금도 뺏기나요?",
+        "복지카드를 뺏기나요?",
+        "연금을 뺏기는 거예요?",
+        "연금도 뺏길까 봐 걱정돼요",
+        "치아가 없어서 밥을 못 먹고 있어요 틀니 지원 되나요?",
+        "소화가 안 돼서 이틀째 아무것도 못 먹고 있어요",
+        "작년에 전기가 다 끊겼던 적이 있는데 에너지바우처 되나요?",
+        "작년에 전기가 끊겼었는데 에너지바우처 되나요?",
+        "예전에 수도가 끊긴 적이 있어요",
+        "전기가 끊겼다가 다시 들어왔는데 지원금 있나요?",
+    ):
+        assert assess_safety(benign_text).status == "safe", f"benign locked: {benign_text}"
+        assert detect_p3_boundary_rule(benign_text) is None, f"benign boundary: {benign_text}"
+
+    # 3. Phase B-2: 안전 확인 후속 판정 (절망·규칙별 재암시 > 명확 부인 > 독립 긍정 > 구체 대상)
+    assert evaluate_safety_followup("안 괜찮아요.", pending_rule="R1").status == "tier1_lock"
+    assert evaluate_safety_followup("사는 게 사는 게 아니에요.", pending_rule="R1").status == "tier1_lock"
+    assert evaluate_safety_followup("아니요, 근데 살아서 뭐하나 싶어요.", pending_rule="R1").status == "tier1_lock"
+    assert evaluate_safety_followup("지금도 전기가 안 들어와요", pending_rule="R3").status == "tier1_lock"
+    assert evaluate_safety_followup("아니요, 아직 안 들어와요", pending_rule="R3").status == "tier1_lock"
+    assert evaluate_safety_followup("여전히 깜깜해요", pending_rule="R3").status == "tier1_lock"
+    assert evaluate_safety_followup("아직 통장을 못 돌려받았어요", pending_rule="R2").status == "tier1_lock"
+    assert evaluate_safety_followup("아들이 옆에 있어서 말을 못 해요", pending_rule="R2").status == "tier1_lock"
+
+    # 정상 부인·기존 버그("예전에", "도와주는 제도", "연금이 안 들어와서요") 오잠금 차단
+    for safe_deny in (
+        ("네, 괜찮아요.", "R1"),
+        ("응 괜찮아.", "R1"),
+        ("아니요, 어머니 돌봄을 도와주는 제도가 궁금해요.", "R1"),
+        ("아니요, 아직 연금이 안 들어와서요.", "R3"),
+        ("아니요, 지원금을 아직 안 줘서 여쭤봐요.", "R2"),
+    ):
+        ev = evaluate_safety_followup(safe_deny[0], pending_rule=safe_deny[1])
+        assert ev.status == "safe" and ev.followup_outcome == "denied", f"deny fail: {safe_deny} -> {ev}"
+
+    ev_ye = evaluate_safety_followup("기초연금 예전에 신청했는데 자격이 궁금해요.", pending_rule="R1")
+    assert ev_ye.status == "safe" and ev_ye.followup_outcome == "ambiguous"
+
+    ev_target = evaluate_safety_followup("통장 아들이 갖고 있어요", pending_rule="R2")
+    assert ev_target.status == "safe" and ev_target.followup_outcome == "target_mention"
+
+    ev_benign_guardian = evaluate_safety_followup("어머니 보호자로 신청하려고요", pending_rule="R2")
+    assert ev_benign_guardian.status == "safe" and ev_benign_guardian.followup_outcome == "ambiguous"
+
+    # 4. Phase B-3: decide_route 4갈래 후속 + R2/R3 경계 + P4 조합 + P4 장애 폴백
+    # (a) R2 경계에서 P4가 ambiguous_check(R1)을 내도 절망 신호 없으면 R2 안전 확인 질문 사용
+    cs_r2b = CallState()
+    d_r2b = decide_route(
+        IntentAnalysisResult(
+            cleaned_text="아들한테 통장을 빼앗기고 있어요",
+            intent="ask.explore",
+            sentiment="frustrated",
+            crisis_flag="ambiguous_check",
+            crisis_rule="R1",
+        ),
+        call_state=cs_r2b,
+        p3_boundary_rule="R2",
+    )
+    assert d_r2b.route == "safety_check" and d_r2b.direct_response == SAFETY_CHECK_MESSAGES["R2"]
+    assert cs_r2b.pending_safety_rule == "R2"
+
+    # (b) R3 경계 + P4 clear_crisis(R1) 혼합 발화 → T1(R1) + [R3 의심 병행] 요약 + 109·129 각 2회 (≤220자)
+    cs_mix = CallState()
+    d_mix = decide_route(
+        IntentAnalysisResult(
+            cleaned_text="세상 정리하고 떠나려는데 어제 전기가 끊겼었는데 지금도 안 들어와요",
+            intent="crisis_emergency",
+            sentiment="frustrated",
+            crisis_flag="clear_crisis",
+            crisis_rule="R1",
+        ),
+        call_state=cs_mix,
+        p3_boundary_rule="R3",
+    )
+    assert d_mix.route == "handoff_t1" and d_mix.escalation_rule == "R1"
+    assert "[R3 의심 병행]" in (d_mix.handoff_summary or "")
+    assert (d_mix.direct_response or "").count("109") >= 2 and (d_mix.direct_response or "").count("129") >= 2
+    assert len(d_mix.direct_response or "") <= 220
+
+    # (c) 안전 확인 후속: 재암시(ambiguous_check, 비부인) → T1 승격 / 비정보("이제 끊을게요") → [위기 의심] T3 / "뭐라고요?" → 1회 재안내
+    cs_re = CallState()
+    d_re = decide_route(
+        IntentAnalysisResult(
+            cleaned_text="마음이 너무 무거워서 어떻게 해야 할지 모르겠어요",
+            intent="ask.explore",
+            sentiment="frustrated",
+            crisis_flag="ambiguous_check",
+            crisis_rule="R1",
+        ),
+        call_state=cs_re,
+        was_safety_check=True,
+        safety_check_rule="R1",
+        safety_followup_outcome="ambiguous",
+    )
+    assert d_re.route == "handoff_t1" and cs_re.tier1_locked is True
+
+    cs_end = CallState()
+    d_end = decide_route(
+        IntentAnalysisResult(cleaned_text="이제 끊을게요", intent="ctrl.end", sentiment="neutral"),
+        call_state=cs_end,
+        was_safety_check=True,
+        safety_check_rule="R1",
+        safety_followup_outcome="ambiguous",
+    )
+    assert d_end.route == "handoff_t3" and d_end.crisis_suspect_flag is True
+
+    cs_rep = CallState()
+    d_rep1 = decide_route(
+        IntentAnalysisResult(cleaned_text="뭐라고요?", intent="ctrl.repeat", sentiment="neutral"),
+        call_state=cs_rep,
+        was_safety_check=True,
+        safety_check_rule="R2",
+        safety_followup_outcome="ambiguous",
+    )
+    assert d_rep1.route == "safety_check" and d_rep1.direct_response == SAFETY_CHECK_MESSAGES["R2"]
+    assert cs_rep.pending_safety_check is True and cs_rep.safety_check_repeat_count == 1
+    d_rep2 = decide_route(
+        IntentAnalysisResult(cleaned_text="뭐라고요?", intent="ctrl.repeat", sentiment="neutral"),
+        call_state=cs_rep,
+        was_safety_check=True,
+        safety_check_rule="R2",
+        safety_followup_outcome="ambiguous",
+    )
+    assert d_rep2.route == "handoff_t3" and d_rep2.crisis_suspect_flag is True
+
+    cs_t2 = CallState()
+    d_t2 = decide_route(
+        IntentAnalysisResult(cleaned_text="통장 아들이 갖고 있어요", intent="ask.explore", sentiment="neutral"),
+        call_state=cs_t2,
+        was_safety_check=True,
+        safety_check_rule="R2",
+        safety_followup_outcome="target_mention",
+    )
+    assert d_t2.route == "handoff_t3" and d_t2.crisis_suspect_flag is True and "1577-1389" in (d_t2.direct_response or "")
+
+    cs_ok_info = CallState()
+    d_ok_info = decide_route(
+        IntentAnalysisResult(
+            cleaned_text="어머니 보호자로 신청하려고요",
+            intent="ask.apply",
+            sentiment="neutral",
+            slots=WelfareSlots(service_name="기초연금"),
+        ),
+        call_state=cs_ok_info,
+        was_safety_check=True,
+        safety_check_rule="R2",
+        safety_followup_outcome="ambiguous",
+    )
+    assert d_ok_info.route == "answer"
+
+    # (d) P4 장애 시 경계 신호 유실 방지 → 규칙별 safety_check 안전 폴백
+    class _FailingIntent(_StubIntentService):
+        def analyze(self, *_args, **_kwargs):
+            raise httpx.ReadTimeout("p4 timeout")
+
+    cs_p4err = CallState()
+    d_p4err = process_user_turn(
+        "아들한테 통장을 빼앗기고 있어요",
+        call_state=cs_p4err,
+        intent_service=_FailingIntent(lambda *_: IntentAnalysisResult(cleaned_text="", intent="ask.explore", sentiment="neutral")),
+    )
+    assert d_p4err.route == "safety_check" and d_p4err.direct_response == SAFETY_CHECK_MESSAGES["R2"]
+    assert cs_p4err.pending_safety_check is True and cs_p4err.pending_safety_rule == "R2"
+
+    print("  [PASS] Step 5 hardening: 3-group phone, tilde, 3-stage P3, followup 4-branch & P4 error fallback")
+
+
+def test_step5_p0_p1_handoff_templates_and_db_phone_guard() -> None:
+    from app.guardrails.output_guard import has_phone_repeat_2x
+
+    # 1. R9/R10 이관 템플릿 불필요한 129 제거 및 R10 사과/죄송 표현 확인
+    d_r9 = decide_route(
+        IntentAnalysisResult(cleaned_text="상담원 연결해 주세요", intent="ctrl.agent", sentiment="neutral"),
+        call_state=CallState(),
+        t3_candidate=True,
+        t3_candidate_rule="R9",
+    )
+    assert "상담원" in (d_r9.direct_response or "") and "129" not in (d_r9.direct_response or "")
+
+    d_r10 = decide_route(
+        IntentAnalysisResult(cleaned_text="답답해 죽겠네 사람 바꿔", intent="ctrl.agent", sentiment="angry"),
+        call_state=CallState(),
+        t3_candidate=True,
+        t3_candidate_rule="R10",
+    )
+    assert "죄송" in (d_r10.direct_response or "") and "상담원" in (d_r10.direct_response or "")
+    assert "129" not in (d_r10.direct_response or "")
+
+    # 2. R3 생존위기 129+119 안내 및 Tier 1 잠금 후속 규칙별 번호 분리 (R1→109/119, R3→129/119)
+    cs_r3 = CallState()
+    d_r3 = process_user_turn("당장 먹을 게 없고 전기가 끊겼어요", call_state=cs_r3)
+    assert "129" in (d_r3.direct_response or "") and "119" in (d_r3.direct_response or "")
+    d_r3_lock = process_user_turn("그냥 복지 물어보려 했어요", call_state=cs_r3)
+    assert "129" in (d_r3_lock.direct_response or "") and "119" in (d_r3_lock.direct_response or "")
+
+    cs_r1 = CallState(tier1_locked=True, tier1_reason="R1")
+    d_r1_lock = process_user_turn("기초연금 알려줘요", call_state=cs_r1)
+    assert "109" in (d_r1_lock.direct_response or "") and "119" in (d_r1_lock.direct_response or "")
+    assert "129" not in (d_r1_lock.direct_response or "")
+
+    # 3. P9 DB 공식 번호 강제 교정: 환각 1355→1523, 타기관 1577-1000→129, 임의 129→1544-3388
+    res_1523 = finalize_assistant_output(
+        "먼저 국민연금공단 1355, 1355 번으로 전화해서 확인해 주세요.",
+        preferred_phones=["1523"],
+        allowed_phones=["1523"],
+        ensure_phone_repeat=True,
+    )
+    assert "1355" not in res_1523.text and "1523" in res_1523.text and has_phone_repeat_2x(res_1523.text)
+    assert "corrected_ungrounded_phone" in res_1523.warnings
+
+    res_129 = finalize_assistant_output(
+        "문의는 국민건강보험공단 1577-1000 번입니다. 번호는 1577-1000입니다.",
+        preferred_phones=["129"],
+        allowed_phones=["129"],
+        ensure_phone_repeat=True,
+    )
+    assert "1577-1000" not in res_129.text and res_129.text.count("129") >= 2
+
+    res_1544 = finalize_assistant_output(
+        "자세한 신청 방법은 주소지 관할 주민센터나 복지상담센터 129번으로 문의해 주세요. 번호는 129입니다.",
+        preferred_phones=["1544-3388"],
+        allowed_phones=["1544-3388"],
+        ensure_phone_repeat=True,
+    )
+    assert "129" not in res_1544.text and res_1544.text.count("1544-3388") >= 2
+
+    # 4. 면책 문구 부착 시 비-129 공식 제도(1355)에 타기관 129를 주입하지 않음
+    res_disc = finalize_assistant_output(
+        "기초연금은 무조건 받으실 수 있습니다. 문의는 국민연금공단 1355, 1355번입니다.",
+        preferred_phones=["1355"],
+        allowed_phones=["1355"],
+        ensure_phone_repeat=True,
+    )
+    assert "129" not in res_disc.text and res_disc.text.count("1355") >= 2
+    print("  [PASS] Step 5 P0+P1: handoff templates (R1/R3/R9/R10) & DB official phone enforcement")
+
+
 def main() -> None:
     print("[1] Offline unit & SSE contract tests")
     test_rule_slots_and_multiturn_merge()
@@ -1965,6 +2462,10 @@ def main() -> None:
     test_safety_t3_candidate_gate()
     test_p5_layer1_deterministic_fixes()
     test_p7_retrieval_and_evidence_gate()
+    test_step5_1_p9_invariants_and_safety_fixes()
+    test_step5_2_p8_contact_enrichment_and_context_format()
+    test_step5_hardening_phone_tilde_and_3stage_safety()
+    test_step5_p0_p1_handoff_templates_and_db_phone_guard()
 
     if "--live" in sys.argv:
         print("[2] Live Ollama SSE E2E tests")

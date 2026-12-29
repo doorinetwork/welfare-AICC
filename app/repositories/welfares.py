@@ -89,6 +89,41 @@ class WelfareRepository:
         with self.db.read() as conn:
             return {(source, serv_id): (url or "").strip() or None for source, serv_id, url in conn.execute(query)}
 
+    def policy_contacts(
+        self, central_ids: list[str], regional_ids: list[str],
+    ) -> dict[tuple[str, str], tuple[str | None, str | None]]:
+        """하이브리드 검색 결과의 중앙·지자체 공식 연락처(`rprs_ctadr`, `detail`)를 PK 조회로 보강한다."""
+        subqueries = []
+        if central_ids:
+            subqueries.append(
+                select(
+                    literal("중앙부처"),
+                    CentralWelfareDetail.serv_id,
+                    CentralWelfareDetail.rprs_ctadr,
+                    CentralWelfareDetail.detail,
+                ).where(CentralWelfareDetail.serv_id.in_(central_ids))
+            )
+        if regional_ids:
+            subqueries.append(
+                select(
+                    literal("지자체"),
+                    RegionalWelfareDetail.serv_id,
+                    literal(None),
+                    RegionalWelfareDetail.detail,
+                ).where(RegionalWelfareDetail.serv_id.in_(regional_ids))
+            )
+        if not subqueries:
+            return {}
+        query = union_all(*subqueries) if len(subqueries) > 1 else subqueries[0]
+        with self.db.read() as conn:
+            return {
+                (source, serv_id): (
+                    (rprs or "").strip() or None,
+                    (detail or "").strip() or None,
+                )
+                for source, serv_id, rprs, detail in conn.execute(query)
+            }
+
     # 중앙부처 복지 목록·상세 ORM 읽기 전용 조회
     def search_central(
         self,

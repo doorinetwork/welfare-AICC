@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import httpx
@@ -17,6 +18,8 @@ from app.rag.discovery import choice_name
 from app.rag.queries import resolve_program
 from app.schemas.intent import INFO_INTENTS, IntentAnalysisResult, WelfareSlots
 from app.services.intent_service import IntentService, build_standalone_query
+
+logger = logging.getLogger("uvicorn.error")
 
 
 def make_intent_node(intent_service: IntentService):
@@ -30,8 +33,9 @@ def make_intent_node(intent_service: IntentService):
         clarify_count = call_state.clarify_count if call_state is not None else 0
         t3_candidate = bool(state.get("t3_candidate"))
         t3_candidate_rule = state.get("t3_candidate_rule")
+        p3_boundary_rule = state.get("p3_boundary_rule")
         choices = call_state.service_choices if call_state else None
-        if choices and not t3_candidate and call_state.last_missing_slots == ["service_name"]:
+        if choices and not t3_candidate and not p3_boundary_rule and call_state.last_missing_slots == ["service_name"]:
             if ctx.call_mode:
                 reply = "".join(cleaned_text.split()).rstrip(".!?")
                 if reply in {"다시요", "다시말해주세요", "다시말씀해주세요", "뭐라고요", "잘못들었어요"} or (
@@ -97,7 +101,7 @@ def make_intent_node(intent_service: IntentService):
             if prev_user:
                 ctx_kwargs["prev_user_utterance"] = prev_user
 
-        if t3_candidate:
+        if t3_candidate or p3_boundary_rule:
             ctx_kwargs["skip_fast_path"] = True
 
         try:
@@ -108,12 +112,24 @@ def make_intent_node(intent_service: IntentService):
                 clarify_count=clarify_count,
                 **ctx_kwargs,
             )
-        except (httpx.TimeoutException, httpx.HTTPError):
-            if not t3_candidate:
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            if not t3_candidate and not p3_boundary_rule:
                 raise
+            logger.warning(
+                "p4_error_fallback request_id=%s t3_candidate=%s p3_boundary_rule=%s error=%s",
+                ctx.request_id, t3_candidate, p3_boundary_rule, type(exc).__name__,
+            )
+            record_payload(
+                "p4_error_fallback",
+                "triggered",
+                t3_candidate=t3_candidate,
+                t3_candidate_rule=t3_candidate_rule,
+                p3_boundary_rule=p3_boundary_rule,
+                error=type(exc).__name__,
+            )
             analysis = IntentAnalysisResult(
                 cleaned_text=cleaned_text,
-                intent="ctrl.agent",
+                intent="ctrl.agent" if t3_candidate else "ask.explore",
                 sentiment="angry" if t3_candidate_rule == "R10" else "neutral",
                 analysis_source="safety_guard",
             )

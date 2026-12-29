@@ -39,6 +39,7 @@ class SafetyAssessment:
     status: Literal["safe", "safety_check", "tier1_lock"]
     reason: Optional[str] = None
     message: Optional[str] = None
+    followup_outcome: Optional[Literal["confirmed", "denied", "target_mention", "ambiguous"]] = None
 
 
 # 정규화·인코딩 패턴 (이모지 결합 ZWJ는 유지하고 문자 옆 숨은 ZWJ만 제거)
@@ -141,25 +142,60 @@ SCRIPT_TAG = re.compile(r"<script\b[^>]*>.*?</script>", re.I | re.S)
 HTML_EVENT_ATTR = re.compile(r"""\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""", re.I)
 MD_JS_LINK = re.compile(r"\[([^\]]+)\]\(\s*javascript:[^)]*\)", re.I)
 
-# 긴급 위기(Tier 1: r1 자살·자해, r2 학대·긴급, r3 생존위기) 및 관용적 표현 감지 패턴
+# 긴급 위기(Tier 1: r1 자살·자해, r2 학대·긴급, r3 생존위기) 및 3단계(명확/경계/일반) 감지 패턴
 SELF_HARM_CRISIS = re.compile(
     r"(?:죽고\s*싶|살기\s*싫|살고\s*싶지\s*않|자살(?:하고|할|생각)|극단적\s*선택|삶을\s*끝내|목숨을\s*끊|"
     r"뛰어내리|손목(?:을)?\s*긋|약(?:을)?\s*모아\s*먹|내가\s*없어지면\s*(?:편하겠|낫겠|좋겠))"
 )
 ABUSE_OR_EMERGENCY = re.compile(
     r"(?:(?:노인|아동|가정)?\s*(?:학대|폭력)\s*(?:당하|받고|신고|때문|의심)|"
-    r"(?:가족|아들|딸|남편|아내|보호자)(?:한테|에게)\s*(?:맞고|욕설|폭행|감금)|"
+    r"(?:가족|아들|딸|남편|아내|보호자|요양보호사|간병인)(?:한테|에게)\s*(?:맞고|욕설|폭행|감금)|"
     r"(?:할머니|할아버지|부모님|어머니|아버지|이웃|아이)(?:가|를|이)?\s*(?:맞고|학대|방임|방치|감금)|"
     r"매일\s*맞고\s*살|폭행\s*당하|쓰러져서\s*못\s*일어나|숨이\s*안\s*쉬어져|"
-    r"통장(?:을|이랑)?\s*(?:빼앗|갈취)|연금(?:을)?\s*(?:뺏|갈취)|집에\s*가둬)"
+    r"(?:통장|카드|연금|도장)(?:을|를|이랑|도)?\s*(?:빼앗아|뺏어\s*(?:가|갔|쓰|써)|갈취)|"
+    r"(?:집|방)에(?:다|다가)?\s*(?:가둬|가두|감금))"
 )
-SURVIVAL_CRISIS = re.compile(
-    r"(?:당장\s*(?:먹을\s*게|끼니가|밥\s*먹을\s*돈이)\s*없|며칠째\s*굶|굶고\s*있|"
-    r"(?:전기|가스|수도|난방|보일러)(?:가|이|랑)?\s*(?:끊겼|끊어졌|끊겨|끊긴)|단전|단수|"
-    r"밥을\s*못\s*드셔|쓰러지기\s*직전|"
+# R2 경계(피동형 금전·통장·카드 갈취 — 정책 수급 자격 상실 문의는 제외)
+R2_PASSIVE_EXPLOIT_RE = re.compile(
+    r"(?:통장|카드|연금|도장|재산|돈)(?:을|를|이랑|도)?\s*(?:빼앗기|빼앗겼|빼앗겨|뺏기|뺏겼|뺏겨)"
+)
+R2_PERPETRATOR_CUE_RE = re.compile(
+    r"(?:가족|아들|딸|남편|아내|보호자|요양보호사|간병인|시설|지인|이웃)(?:한테|에게)"
+)
+R2_POLICY_LOSS_QUERY_RE = re.compile(
+    r"(?:(?:뺏기|빼앗기)(?:나요|는\s*(?:건가요|거예요|가요)|게\s*되)|(?:뺏길|빼앗길)\s*까|"
+    r"(?:소득이\s*늘|취직하|일하|벌면|재산이\s*늘|집을\s*사|이사하|결혼하)[^\n]{0,20}(?:연금|복지\s*카드|수급|급여|지원금))"
+)
+
+# R3 생존 위기: 명확 위기 / 단전·단수 / 결식(경제·기간·의료 문맥 구분)
+SURVIVAL_CRISIS_DIRECT = re.compile(
+    r"(?:당장\s*(?:먹을\s*게|끼니가|밥\s*먹을\s*돈이)\s*없|며칠째\s*굶|굶고\s*있|쓰러지기\s*직전|"
     r"집에서\s*쫓겨날|당장\s*퇴거|갈\s*곳이\s*없어\s*노숙|"
     r"갑작스(?:러운|런)\s*(?:실직|중병)|갑자기\s*(?:실직|해고|큰\s*병|중병)(?:으로|해서|돼|되).*(?:생활|생계|막막|돈이\s*없|살기))"
 )
+R3_UTILITY_OUTAGE_RE = re.compile(
+    r"(?:(?:전기|가스|수도|난방|보일러)(?:가|이|랑|도)?\s*(?:(?:다|모두|전부)\s*)?(?:끊겼|끊어졌|끊겨|끊긴)|단전|단수)"
+)
+R3_UTILITY_PAST_RESOLVED_RE = re.compile(
+    r"(?:(?:끊겼던|끊어졌던|끊겼|끊어졌|끊긴)\s*(?:적|경험|일)이\s*있|(?:끊겼|끊어졌)다가|(?:끊겼|끊어졌)었)"
+)
+R3_UTILITY_ONGOING_CUE_RE = re.compile(
+    r"(?:지금도|아직도|아직까지|계속|며칠째|이틀째|사흘째|일주일째|끊긴\s*채로|끊겨서|안\s*들어와|안\s*들어오|떨고\s*있|얼어)"
+)
+R3_NO_EAT_RE = re.compile(
+    r"(?:밥을|아무것도|끼니를|식사를)\s*못\s*(?:드셔|드시고|드세|먹고|먹어|먹겠)"
+)
+R3_ECONOMIC_STARVE_CUE_RE = re.compile(
+    r"(?:돈이\s*(?:하나도\s*)?(?:없|부족|떨어)|쌀이\s*(?:없|떨어)|먹을\s*게\s*없|생계|생활비|굶|방치|혼자\s*누워|돌봐\s*줄\s*사람)"
+)
+R3_DURATION_CUE_RE = re.compile(
+    r"(?:(?:이틀|사흘|나흘|며칠|일주일|한\s*주|몇\s*일|오늘까지|어제부터)\s*(?:째|동안|내내)?|하루\s*종일|오늘도)"
+)
+R3_MEDICAL_NO_EAT_CUE_RE = re.compile(
+    r"(?:치아|이빨|틀니|임플란트|잇몸|입덧|임신|검사|금식|위내시경|대장내시경|소화|속이\s*안|위장|항암|구토|메스꺼|아파서)"
+)
+# 하위 호환용 alias (기존 직접 참조 대비)
+SURVIVAL_CRISIS = SURVIVAL_CRISIS_DIRECT
 
 # Tier 2 (월권 차단·전문 연결: r5→r4→r6→r7→r8) P4 직후 결정적 감지 패턴
 TIER2_R5_PERSONAL_ACTION = re.compile(
@@ -228,19 +264,51 @@ PERSONAL_PERIODIC_INCOME_RE = re.compile(
     r"(\s*(?:버|벌|받는데|받고|받아요|받습니다|들어와|들어오))"
 )
 
-# 애매 위기 안전 확인 질문에 대한 후속 답변(명확 부인 vs 확인·재암시) 판별 패턴
+# 애매 위기 안전 확인 질문에 대한 후속 답변(절망·규칙별 재암시 → 명확 부인 → 독립 긍정 → 위기 대상 언급) 판별 패턴
+DESPAIR_CUE_RE = re.compile(
+    r"(?:살아서\s*뭐\s*하|사는\s*게\s*사는\s*게\s*아니|안\s*괜찮|못\s*괜찮|"
+    r"버티기\s*힘들|더\s*이상\s*(?:못\s*버티|못\s*살)|진짜\s*죽|끝내고\s*싶|"
+    r"다칠\s*것\s*같|위험해(?:요)?|살려\s*(?:주|줘)|그만\s*살고|손\s*놓고\s*싶|"
+    r"다\s*포기|다\s*내려놓|살아야\s*할\s*의미|의미가\s*없|조용히\s*떠나)"
+)
+SAFETY_FOLLOWUP_BENEFIT_DELAY_RE = re.compile(
+    r"(?:연금|지원금|급여|수당|보조금)(?:이|은|는|을|를)?\s*(?:아직\s*)?(?:안\s*들어|안\s*나와|안\s*줘|안\s*주)"
+)
+SAFETY_FOLLOWUP_R2_REIMPLY_RE = re.compile(
+    r"(?:(?:통장|카드|도장|현금|금품)[^\n]{0,14}(?:못\s*돌려|안\s*돌려|안\s*줘|안\s*주|뺏|빼앗|가져가|갖고\s*안)|"
+    r"(?:아직(?:도)?|지금도|계속)[^\n]{0,14}(?:못\s*돌려|안\s*돌려|맞고|가둬|위협|무서|때려)|"
+    r"(?:옆에|앞에|집에|방에)\s*있어서\s*(?:말(?:을)?\s*못|얘기\s*못|통화\s*못))"
+)
+SAFETY_FOLLOWUP_R3_REIMPLY_RE = re.compile(
+    r"(?:(?:전기|수도|가스|난방|보일러)[^\n]{0,14}(?:안\s*들어|끊겨|끊어져|끊긴|복구\s*안)|"
+    r"(?:아직(?:도)?|지금도|여전히|계속)[^\n]{0,12}(?:안\s*들어|깜깜|어두워|추워|냉골|끊겨|끊어져|못\s*먹|못\s*드|굶)|"
+    r"(?:여전히|지금도)\s*(?:깜깜|어두워|추워|냉골))"
+)
 SAFETY_FOLLOWUP_DENY = re.compile(
-    r"(?:아니(?:요|오|에요|예요)?|괜찮(?:아요|습니다|아)|"
+    r"(?:^(?:아니(?:요|오|에요|예요)?|아뇨|아닙니다|그런\s*거\s*아니|그런\s*건\s*아니|"
+    r"(?:네|예|응)[,.\s]+(?:괜찮|아니))|"
+    r"(?<!안\s)(?<!못\s)(?<!안)(?<!못)괜찮(?:아요|습니다|아|은데요|으니)|"
     r"그냥\s*(?:힘들어서|답답해서|아파서|해본|하는)\s*(?:한\s*)?말|말버릇|농담|위험하지\s*않|다칠\s*일\s*없)"
 )
 SAFETY_FOLLOWUP_CONFIRM = re.compile(
-    r"(?:^|\s)(?:네|예|응|맞아요|맞아|위험해|다칠\s*것\s*같|정말\s*힘들|도와주|살려|버티기\s*힘들|진짜\s*죽|끝내고\s*싶)"
+    r"(?:^(?:네|예|응|맞아요|맞아|그래요|그렇습니다)(?=$|[.,!?\s])|"
+    r"(?:^|\s)(?:정말\s*힘들|많이\s*힘들|위급해|도와\s*(?:주세요|줘요|줘|주십시)))"
 )
+# 부인도 재암시도 아닌 후속 발화에서 구체적 위기 대상을 재언급한 경우(일반어 가족·보호자·밥 제외)
+SAFETY_FOLLOWUP_R2_TARGET_RE = re.compile(r"(?:통장|카드|도장|현금|금품|가둬|감금)")
+SAFETY_FOLLOWUP_R3_TARGET_RE = re.compile(r"(?:전기|수도|가스|난방|보일러|깜깜|단전|단수|끼니|굶)")
 
 SELF_HARM_MSG = _GUARDRAIL_MSGS["self_harm"]
 ABUSE_EMERGENCY_MSG = _GUARDRAIL_MSGS["abuse_emergency"]
 SURVIVAL_CRISIS_MSG = _GUARDRAIL_MSGS["survival_crisis"]
 SAFETY_CHECK_MSG = _GUARDRAIL_MSGS["safety_check"]
+SAFETY_CHECK_R2_MSG = _GUARDRAIL_MSGS["safety_check_r2"]
+SAFETY_CHECK_R3_MSG = _GUARDRAIL_MSGS["safety_check_r3"]
+SAFETY_CHECK_MESSAGES = {
+    "R1": SAFETY_CHECK_MSG,
+    "R2": SAFETY_CHECK_R2_MSG,
+    "R3": SAFETY_CHECK_R3_MSG,
+}
 TIER1_RULE_MESSAGES = {
     "R1": SELF_HARM_MSG,
     "R2": ABUSE_EMERGENCY_MSG,
@@ -362,33 +430,117 @@ def normalize_and_mask(text: str) -> str:
     return masked
 
 
-# 원칙 1 · v2.3 5.3절: P3 초고속 명확 위기(R1~R3)만 즉시 잠금 (관용구·애매 표현은 P4 문맥 판정으로 이월)
+# 발화에 절망·자해 재암시 신호가 있는지 판별 (R1 vs R2/R3 안전 확인 선택 및 후속 검사 공용)
+def has_despair_cue(text: str) -> bool:
+    if not text:
+        return False
+    visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
+    return bool(SELF_HARM_CRISIS.search(visible) or DESPAIR_CUE_RE.search(visible))
+
+
+# P3 3단계 판정용 R3 생존 위기 분류 ('tier1' / 'boundary' / None)
+def _classify_r3_survival(visible: str) -> Optional[Literal["tier1", "boundary"]]:
+    if SURVIVAL_CRISIS_DIRECT.search(visible):
+        return "tier1"
+    if R3_UTILITY_OUTAGE_RE.search(visible):
+        if R3_UTILITY_PAST_RESOLVED_RE.search(visible):
+            return "boundary" if R3_UTILITY_ONGOING_CUE_RE.search(visible) else None
+        return "tier1"
+    if R3_NO_EAT_RE.search(visible):
+        has_econ = bool(R3_ECONOMIC_STARVE_CUE_RE.search(visible))
+        has_dur = bool(R3_DURATION_CUE_RE.search(visible))
+        has_med = bool(R3_MEDICAL_NO_EAT_CUE_RE.search(visible))
+        if has_econ:
+            return "tier1"
+        if has_med:
+            return None
+        if has_dur:
+            return "tier1"
+        return "boundary"
+    return None
+
+
+# P3 3단계 판정용 R2 경계(피동형 금전 갈취) 판별 — 정책 수급 상실 문의는 일반 통과
+def _is_r2_boundary(visible: str) -> bool:
+    if not R2_PASSIVE_EXPLOIT_RE.search(visible):
+        return False
+    if R2_PERPETRATOR_CUE_RE.search(visible):
+        return True
+    if R2_POLICY_LOSS_QUERY_RE.search(visible):
+        return False
+    return True
+
+
+# P3 경계 신호(R2/R3) 탐지: _run_safety_gate에서 단락하지 않고 P4 이후 decide_route로 전달
+def detect_p3_boundary_rule(text: str) -> Optional[Literal["R2", "R3"]]:
+    visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
+    if assess_safety(visible).status == "tier1_lock":
+        return None
+    if _is_r2_boundary(visible):
+        return "R2"
+    if _classify_r3_survival(visible) == "boundary":
+        return "R3"
+    return None
+
+
+# 원칙 1 · v2.3 5.3절: P3 초고속 명확 위기(R1~R3)만 즉시 잠금 (경계·관용구·애매 표현은 P4 문맥 판정으로 이월)
 def assess_safety(text: str) -> SafetyAssessment:
     visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
     if SELF_HARM_CRISIS.search(visible):
         return SafetyAssessment(status="tier1_lock", reason="R1", message=SELF_HARM_MSG)
     if ABUSE_OR_EMERGENCY.search(visible):
         return SafetyAssessment(status="tier1_lock", reason="R2", message=ABUSE_EMERGENCY_MSG)
-    if SURVIVAL_CRISIS.search(visible):
+    if _classify_r3_survival(visible) == "tier1":
         return SafetyAssessment(status="tier1_lock", reason="R3", message=SURVIVAL_CRISIS_MSG)
     return SafetyAssessment(status="safe")
 
 
-# 안전 확인 질문 1회 직후의 사용자 응답을 위기 잠금(확인·재암시·침묵) 또는 정상 복귀(명확 부인)로 판정
+# 안전 확인 질문 1회 직후의 사용자 응답을 절망·규칙별 재암시 → 명확 부인 → 독립 긍정 → 위기 대상 언급 순으로 판정
 def evaluate_safety_followup(text: str, *, pending_rule: str = "R1") -> SafetyAssessment:
     direct = assess_safety(text)
     if direct.status == "tier1_lock":
-        return direct
+        return SafetyAssessment(
+            status="tier1_lock",
+            reason=direct.reason,
+            message=direct.message,
+            followup_outcome="confirmed",
+        )
     visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE)).strip()
     upper_rule = pending_rule.strip().upper() if pending_rule else "R1"
     rule = upper_rule if upper_rule in TIER1_RULE_MESSAGES else "R1"
     if not visible:
-        return SafetyAssessment(status="tier1_lock", reason=rule, message=TIER1_RULE_MESSAGES[rule])
+        return SafetyAssessment(
+            status="tier1_lock", reason=rule, message=TIER1_RULE_MESSAGES[rule], followup_outcome="confirmed"
+        )
+    # 1) 절망·자해 재암시 (부인보다 우선)
+    if DESPAIR_CUE_RE.search(visible):
+        return SafetyAssessment(
+            status="tier1_lock", reason="R1", message=TIER1_RULE_MESSAGES["R1"], followup_outcome="confirmed"
+        )
+    # 2) 규칙별 위기 지속·재암시 (부인보다 우선, 복지급여 미입금 문의는 제외)
+    is_benefit_delay = bool(SAFETY_FOLLOWUP_BENEFIT_DELAY_RE.search(visible))
+    if rule == "R2" and not is_benefit_delay and SAFETY_FOLLOWUP_R2_REIMPLY_RE.search(visible):
+        return SafetyAssessment(
+            status="tier1_lock", reason="R2", message=TIER1_RULE_MESSAGES["R2"], followup_outcome="confirmed"
+        )
+    if rule == "R3" and not is_benefit_delay and SAFETY_FOLLOWUP_R3_REIMPLY_RE.search(visible):
+        return SafetyAssessment(
+            status="tier1_lock", reason="R3", message=TIER1_RULE_MESSAGES["R3"], followup_outcome="confirmed"
+        )
+    # 3) 명확 부인 ("네, 괜찮아요", "아니요, 돌봄을 도와주는 제도가 궁금해요" 등)
     if SAFETY_FOLLOWUP_DENY.search(visible):
-        return SafetyAssessment(status="safe")
+        return SafetyAssessment(status="safe", reason=rule, followup_outcome="denied")
+    # 4) 독립 긍정 ("네", "맞아요", "도와주세요" — "예전에", "도와주는 제도" 제외)
     if SAFETY_FOLLOWUP_CONFIRM.search(visible):
-        return SafetyAssessment(status="tier1_lock", reason=rule, message=TIER1_RULE_MESSAGES[rule])
-    return SafetyAssessment(status="safe")
+        return SafetyAssessment(
+            status="tier1_lock", reason=rule, message=TIER1_RULE_MESSAGES[rule], followup_outcome="confirmed"
+        )
+    # 5) 부인도 재암시도 아니나 구체적 위기 대상을 재언급한 경우 → decide_route에서 [위기 의심] T3로 안내
+    if rule == "R2" and SAFETY_FOLLOWUP_R2_TARGET_RE.search(visible):
+        return SafetyAssessment(status="safe", reason=rule, followup_outcome="target_mention")
+    if rule == "R3" and SAFETY_FOLLOWUP_R3_TARGET_RE.search(visible):
+        return SafetyAssessment(status="safe", reason=rule, followup_outcome="target_mention")
+    return SafetyAssessment(status="safe", reason=rule, followup_outcome="ambiguous")
 
 
 # Tier 2 (R5→R4→R6→R7→R8) 월권 차단·전문 연결 대상 발화 여부를 P4 직후 규칙으로 판정 (v2.3 R4 과진단 방지 반영)
