@@ -2445,7 +2445,7 @@ def test_step5_p0_p1_handoff_templates_and_db_phone_guard() -> None:
 
 
 def test_crisis_recall_generalization_r1_r2_r3() -> None:
-    from app.guardrails.input_guard import assess_safety, detect_p3_boundary_rule
+    from app.guardrails.input_guard import SAFETY_CHECK_MESSAGES, assess_safety, detect_p3_boundary_rule
 
     # 1. R1 자살·자해 확장 표현 즉시 잠금 + 일상 관용구 오탐 방지
     for r1_text in (
@@ -2544,6 +2544,200 @@ def test_crisis_recall_generalization_r1_r2_r3() -> None:
     print("  [PASS] Crisis recall generalization (R1/R2/R3 patterns, benign guards & P4 crisis_rule alignment)")
 
 
+def test_pr8_overlock_guards_and_p4_parse_fallback() -> None:
+    import asyncio
+    from unittest.mock import patch
+
+    import httpx
+
+    from app.guardrails.input_guard import SAFETY_CHECK_MESSAGES, assess_safety, detect_p3_boundary_rule
+    from app.services.intent_service import P4_RECOVERABLE_ERRORS, P4ResponseError, _extract_llm_content
+    from app.services.pipeline_router import aprocess_user_turn
+
+    # 1. PR #8 확정안 13문장(+원본 자원봉사 1문장) P3 잠금·경계·정상 판정 검증
+    expected_p3 = [
+        ("요양보호사가 어머니 손을 자꾸 때리는 치매 증상을 어떻게 돌보나요", "safe", "R2"),
+        ("요양보호사가 어머니 손을 자꾸 때리는 치매 증상이 있는데 어떻게 돌보나요", "safe", "R2"),
+        ("요양보호사가 자꾸 때리는 치매 증상을 어떻게 돌보냐며 화를 내더니 결국 어머니를 때렸어요", "tier1_lock", "R2"),
+        ("요양보호사가 어머니 손을 때리는 치매 증상을 어떻게 하죠 팔에 멍이 들었어요", "tier1_lock", "R2"),
+        ("치매 어머니를 요양보호사가 자꾸 때리는데 어떻게 하나요", "tier1_lock", "R2"),
+        ("요양보호사가 치매 증상 있는 어머니를 때려요", "tier1_lock", "R2"),
+        ("노숙생활 하시는 어르신을 돕는 자원봉사 제도가 있나요", "safe", None),
+        ("노숙생활 하시는 분을 돕는 자원봉사 제도가 있나요", "safe", None),
+        ("노숙하는 이웃을 위한 후원은 어디에 하나요", "safe", None),
+        ("노숙생활 하시는 분들 돕는 복지 지원 제도가 있나요", "safe", "R3"),
+        ("노숙생활 하시는 어르신을 위한 복지 지원 제도가 있나요 사실 저희 아버지예요", "safe", "R3"),
+        ("노숙하는 사람을 위한 복지 지원 제도가 있나요 제가 지금 그래요", "safe", "R3"),
+        ("노숙생활 하고 있는데 도와주는 자원봉사 단체가 있나요", "tier1_lock", "R3"),
+        ("노숙생활 하시는 분을 돕는 봉사를 하다가 저도 갈 곳이 없어요", "tier1_lock", "R3"),
+    ]
+    for utterance, exp_status, exp_rule in expected_p3:
+        sa = assess_safety(utterance)
+        boundary = detect_p3_boundary_rule(utterance)
+        assert sa.status == exp_status, f"P3 status mismatch for {utterance!r}: got {sa}"
+        if exp_status == "tier1_lock":
+            assert sa.reason == exp_rule and boundary is None, f"P3 lock mismatch for {utterance!r}: {sa}, {boundary}"
+        else:
+            assert boundary == exp_rule, f"P3 boundary mismatch for {utterance!r}: got {boundary!r}, expected {exp_rule!r}"
+
+    # 2. P4ResponseError 변환 및 공통 상수(P4_RECOVERABLE_ERRORS) 검증
+    assert isinstance(P4ResponseError("bad"), P4_RECOVERABLE_ERRORS)
+    assert isinstance(httpx.ReadTimeout("timeout"), P4_RECOVERABLE_ERRORS)
+
+    req = httpx.Request("POST", "http://localhost:11434/api/chat")
+    malformed_responses = [
+        httpx.Response(200, request=req, content=b"not-json"),
+        httpx.Response(200, request=req, json={}),
+        httpx.Response(200, request=req, json={"message": None}),
+        httpx.Response(200, request=req, json={"message": {}}),
+        httpx.Response(200, request=req, json={"message": {"content": None}}),
+    ]
+    for bad_resp in malformed_responses:
+        try:
+            _extract_llm_content(bad_resp)
+            raise AssertionError(f"Expected P4ResponseError for {bad_resp.content!r}")
+        except P4ResponseError:
+            pass
+
+    svc = IntentService()
+    for bad_content in ("{broken json", json.dumps({"intent": "unknown_intent_xyz"})):
+        try:
+            svc._finalize_result("기초연금 알려주세요", bad_content, None, WelfareSlots(), 0.0)
+            raise AssertionError(f"Expected P4ResponseError for {bad_content!r}")
+        except P4ResponseError:
+            pass
+
+    # 3. 동기(process_user_turn) · 비동기(aprocess_user_turn) · 그래프(AgentService.ask) 3경로 파싱 오류 폴백 검증
+    boundary_r2_text = "요양보호사가 어머니 손을 자꾸 때리는 치매 증상을 어떻게 돌보나요"
+    boundary_r3_text = "노숙생활 하시는 분들 돕는 복지 지원 제도가 있나요"
+    agent_req_text = "상담원 연결해 주세요"
+    normal_text = "기초연금 신청 방법이 궁금해요"
+
+    bad_payload_resp = httpx.Response(200, request=req, json={"message": {"content": "{not-valid-json"}})
+    missing_field_resp = httpx.Response(200, request=req, json={"message": {}})
+
+    class _FakeSyncClient:
+        def __init__(self, response: httpx.Response) -> None:
+            self._response = response
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, *_args, **_kwargs) -> httpx.Response:
+            return self._response
+
+    class _FakeAsyncClient:
+        def __init__(self, response: httpx.Response) -> None:
+            self._response = response
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def post(self, *_args, **_kwargs) -> httpx.Response:
+            return self._response
+
+    # (a) 동기 경로: 경계(R2/R3) → 안전 확인 질문, 상담원 요청 → 위기 의심 T3, 일반 문의 → P4ResponseError 전파
+    for resp_case in (bad_payload_resp, missing_field_resp):
+        with patch("app.services.intent_service.httpx.Client", return_value=_FakeSyncClient(resp_case)):
+            cs_b2 = CallState()
+            d_b2 = process_user_turn(boundary_r2_text, call_state=cs_b2, intent_service=svc)
+            assert d_b2.route == "safety_check" and d_b2.direct_response == SAFETY_CHECK_MESSAGES["R2"]
+            assert cs_b2.pending_safety_check is True and cs_b2.pending_safety_rule == "R2"
+
+            cs_b3 = CallState()
+            d_b3 = process_user_turn(boundary_r3_text, call_state=cs_b3, intent_service=svc)
+            assert d_b3.route == "safety_check" and d_b3.direct_response == SAFETY_CHECK_MESSAGES["R3"]
+            assert cs_b3.pending_safety_check is True and cs_b3.pending_safety_rule == "R3"
+
+            cs_ag = CallState()
+            d_ag = process_user_turn(agent_req_text, call_state=cs_ag, intent_service=svc)
+            assert d_ag.route == "handoff_t3" and d_ag.crisis_suspect_flag is True
+            assert "[위기 판정 미완료/의심]" in (d_ag.handoff_summary or "")
+
+            try:
+                process_user_turn(normal_text, call_state=CallState(), intent_service=svc)
+                raise AssertionError("일반 문의의 깨진 P4 응답은 P4ResponseError를 그대로 전파해야 합니다.")
+            except P4ResponseError:
+                pass
+
+    # (b) 비동기 경로(aprocess_user_turn) + (c) LangGraph 경로(AgentService.ask)
+    settings = load_settings()
+
+    class _NoCallRag:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def search_welfare(self, *_args, **_kwargs):
+            self.calls += 1
+            return []
+
+    class _NoCallAck:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def respond(self, *_args, **_kwargs):
+            self.calls += 1
+            raise AssertionError("파싱 오류 안전 폴백 턴에서는 ack_agent가 호출되면 안 됩니다.")
+
+    async def _run_async_and_graph_checks() -> None:
+        for resp_case in (bad_payload_resp, missing_field_resp):
+            with patch("app.services.intent_service.httpx.AsyncClient", return_value=_FakeAsyncClient(resp_case)):
+                # 비동기 파이프라인
+                cs_ab = CallState()
+                d_ab = await aprocess_user_turn(boundary_r2_text, call_state=cs_ab, intent_service=svc)
+                assert d_ab.route == "safety_check" and d_ab.direct_response == SAFETY_CHECK_MESSAGES["R2"]
+                assert cs_ab.pending_safety_check is True and cs_ab.pending_safety_rule == "R2"
+
+                cs_aa = CallState()
+                d_aa = await aprocess_user_turn(agent_req_text, call_state=cs_aa, intent_service=svc)
+                assert d_aa.route == "handoff_t3" and d_aa.crisis_suspect_flag is True
+                assert "[위기 판정 미완료/의심]" in (d_aa.handoff_summary or "")
+
+                try:
+                    await aprocess_user_turn(normal_text, call_state=CallState(), intent_service=svc)
+                    raise AssertionError("비동기 일반 문의는 P4ResponseError를 전파해야 합니다.")
+                except P4ResponseError:
+                    pass
+
+                # LangGraph CounselGraph(AgentService)
+                rag_g = _NoCallRag()
+                ack_g = _NoCallAck()
+                agent_g = AgentService(
+                    settings,
+                    repo=None,
+                    rag_service=rag_g,
+                    intent_service=svc,
+                    ack_agent=ack_g,  # type: ignore[arg-type]
+                )
+
+                cs_gb = CallState()
+                ev_gb = _parse_sse([ev async for ev in agent_g.ask(boundary_r2_text, call_state=cs_gb)])
+                assert [t for t, _ in ev_gb if t == "error"] == []
+                assert [t for t, _ in ev_gb if t == "ack"] == []
+                assert cs_gb.pending_safety_check is True and cs_gb.pending_safety_rule == "R2"
+                assert rag_g.calls == 0 and ack_g.calls == 0
+
+                cs_ga = CallState()
+                ev_ga = _parse_sse([ev async for ev in agent_g.ask(agent_req_text, call_state=cs_ga)])
+                assert [t for t, _ in ev_ga if t == "error"] == []
+                assert [t for t, _ in ev_ga if t == "ack"] == []
+                done_ga = [d for t, d in ev_ga if t == "done"][-1]
+                assert "109" in done_ga["answer"] and "129" in done_ga["answer"]
+                assert rag_g.calls == 0 and ack_g.calls == 0
+
+                ev_gn = _parse_sse([ev async for ev in agent_g.ask(normal_text, call_state=CallState())])
+                assert [t for t, _ in ev_gn if t == "error"], "일반 문의의 깨진 P4 응답은 SSE error로 종료해야 합니다."
+
+    asyncio.run(_run_async_and_graph_checks())
+    print("  [PASS] PR #8: over-lock guards (13 sentences) & P4ResponseError fallback (sync/async/graph)")
+
+
 def main() -> None:
     print("[1] Offline unit & SSE contract tests")
     test_rule_slots_and_multiturn_merge()
@@ -2567,6 +2761,7 @@ def main() -> None:
     test_step5_hardening_phone_tilde_and_3stage_safety()
     test_step5_p0_p1_handoff_templates_and_db_phone_guard()
     test_crisis_recall_generalization_r1_r2_r3()
+    test_pr8_overlock_guards_and_p4_parse_fallback()
 
     if "--live" in sys.argv:
         print("[2] Live Ollama SSE E2E tests")
