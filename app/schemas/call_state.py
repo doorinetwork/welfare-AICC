@@ -149,6 +149,7 @@ class CallState(BaseModel):
     tier1_reason: Optional[str] = None
     pending_safety_check: bool = False
     pending_safety_rule: Optional[CrisisRule] = None
+    safety_check_repeat_count: int = 0
     crisis_flag: Optional[CrisisFlag] = None
     general_amount_guided: bool = False
     pii_notice_sent: bool = False
