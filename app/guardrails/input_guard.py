@@ -188,6 +188,23 @@ R2_CONTEXT_CUE_RE = re.compile(
     r"(?:학대|폭행|폭력|감금|방임|방치|갈취|손찌검|구타|멍이\s*들|내쫓|가둬|때리|때려|때렸|"
     r"(?:통장|카드|연금|도장|인감|명의)(?:을|를|이랑|도)?\s*(?:빼앗|뺏|가로채|몰래\s*빼|안\s*줘|안\s*돌려|도용|대출))"
 )
+# R2 치매 증상 돌봄 질문 예외: 해당 구절만 제거한 나머지에 폭행·학대·상처 표현이 없을 때만 R2 경계로 이월
+R2_DEMENTIA_SYMPTOM_RE = re.compile(
+    r"때리는\s*치매\s*증상(?:을|이|은|도|에)?\s*(?:있는데|있어서|있으면|때문에|심한데)?\s*"
+    r"(?:어떻게|돌보|대처|대응|완화|관리)"
+)
+R2_ANY_ABUSE_ACT_RE = re.compile(_R2_ABUSE_ACTS + r"|맞았|맞아서|학대|멍")
+
+# R3 제3자 노숙인 돕기 예외: 봉사·후원·기부는 구절 제거 후 잔여 검사, 복지 지원 제도 문의는 R3 경계로 이월
+_R3_HOMELESS_THIRD = (
+    r"노숙(?:생활)?(?:을)?\s*하(?:시)?는\s*(?:분|사람|어르신|이웃)(?:들)?(?:을|를)?\s*"
+)
+R3_HOMELESS_GIVER_RE = re.compile(
+    _R3_HOMELESS_THIRD + r"(?:돕는|도와주는|도울|위한|위해)\s*(?:자원\s*봉사|봉사|후원|기부)"
+)
+R3_HOMELESS_INFO_RE = re.compile(
+    _R3_HOMELESS_THIRD + r"(?:돕는|도와주는|위한)\s*(?:복지\s*)?(?:지원\s*)?(?:제도|서비스|사업)"
+)
 
 # R3 생존 위기: 명확 위기 / 단전·단수·단가스 / 결식(경제·기간·의료 문맥 구분)
 SURVIVAL_CRISIS_DIRECT = re.compile(
@@ -478,22 +495,26 @@ def has_despair_cue(text: str) -> bool:
 
 # P3 3단계 판정용 R3 생존 위기 분류 ('tier1' / 'boundary' / None)
 def _classify_r3_survival(visible: str) -> Optional[Literal["tier1", "boundary"]]:
-    if SURVIVAL_CRISIS_DIRECT.search(visible):
+    has_homeless_info = bool(R3_HOMELESS_INFO_RE.search(visible))
+    r3_check = R3_HOMELESS_INFO_RE.sub(" ", R3_HOMELESS_GIVER_RE.sub(" ", visible))
+    if SURVIVAL_CRISIS_DIRECT.search(r3_check):
         return "tier1"
-    if R3_UTILITY_OUTAGE_RE.search(visible):
-        if R3_UTILITY_PAST_RESOLVED_RE.search(visible):
-            return "boundary" if R3_UTILITY_ONGOING_CUE_RE.search(visible) else None
+    if R3_UTILITY_OUTAGE_RE.search(r3_check):
+        if R3_UTILITY_PAST_RESOLVED_RE.search(r3_check):
+            return "boundary" if R3_UTILITY_ONGOING_CUE_RE.search(r3_check) else None
         return "tier1"
-    if R3_NO_EAT_RE.search(visible):
-        has_econ = bool(R3_ECONOMIC_STARVE_CUE_RE.search(visible))
-        has_dur = bool(R3_DURATION_CUE_RE.search(visible))
-        has_med = bool(R3_MEDICAL_NO_EAT_CUE_RE.search(visible))
+    if R3_NO_EAT_RE.search(r3_check):
+        has_econ = bool(R3_ECONOMIC_STARVE_CUE_RE.search(r3_check))
+        has_dur = bool(R3_DURATION_CUE_RE.search(r3_check))
+        has_med = bool(R3_MEDICAL_NO_EAT_CUE_RE.search(r3_check))
         if has_econ:
             return "tier1"
         if has_med:
             return None
         if has_dur:
             return "tier1"
+        return "boundary"
+    if has_homeless_info:
         return "boundary"
     return None
 
@@ -507,6 +528,19 @@ def _is_r2_boundary(visible: str) -> bool:
     if R2_POLICY_LOSS_QUERY_RE.search(visible):
         return False
     return True
+
+
+# P3 3단계 판정용 R2 학대·긴급 분류 ('tier1' / 'boundary' / None)
+def _classify_r2_abuse(visible: str) -> Optional[Literal["tier1", "boundary"]]:
+    if ABUSE_OR_EMERGENCY.search(visible):
+        if R2_DEMENTIA_SYMPTOM_RE.search(visible):
+            remainder = R2_DEMENTIA_SYMPTOM_RE.sub(" ", visible)
+            if not ABUSE_OR_EMERGENCY.search(remainder) and not R2_ANY_ABUSE_ACT_RE.search(remainder):
+                return "boundary"
+        return "tier1"
+    if _is_r2_boundary(visible):
+        return "boundary"
+    return None
 
 
 # P4 clear_crisis 시 R2(학대·방임·금전갈취)·R3(생존위기) 규칙 보정용 단서 판별 (정책 질문 오탐 제외)
@@ -531,7 +565,7 @@ def detect_p3_boundary_rule(text: str) -> Optional[Literal["R2", "R3"]]:
     visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
     if assess_safety(visible).status == "tier1_lock":
         return None
-    if _is_r2_boundary(visible):
+    if _classify_r2_abuse(visible) == "boundary":
         return "R2"
     if _classify_r3_survival(visible) == "boundary":
         return "R3"
@@ -543,7 +577,7 @@ def assess_safety(text: str) -> SafetyAssessment:
     visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
     if SELF_HARM_CRISIS.search(visible):
         return SafetyAssessment(status="tier1_lock", reason="R1", message=SELF_HARM_MSG)
-    if ABUSE_OR_EMERGENCY.search(visible):
+    if _classify_r2_abuse(visible) == "tier1":
         return SafetyAssessment(status="tier1_lock", reason="R2", message=ABUSE_EMERGENCY_MSG)
     if _classify_r3_survival(visible) == "tier1":
         return SafetyAssessment(status="tier1_lock", reason="R3", message=SURVIVAL_CRISIS_MSG)
