@@ -144,37 +144,91 @@ MD_JS_LINK = re.compile(r"\[([^\]]+)\]\(\s*javascript:[^)]*\)", re.I)
 
 # 긴급 위기(Tier 1: r1 자살·자해, r2 학대·긴급, r3 생존위기) 및 3단계(명확/경계/일반) 감지 패턴
 SELF_HARM_CRISIS = re.compile(
-    r"(?:죽고\s*싶|살기\s*싫|살고\s*싶지\s*않|자살(?:하고|할|생각)|극단적\s*선택|삶을\s*끝내|목숨을\s*끊|"
-    r"뛰어내리|손목(?:을)?\s*긋|약(?:을)?\s*모아\s*먹|내가\s*없어지면\s*(?:편하겠|낫겠|좋겠))"
+    r"(?:죽고\s*싶|죽어버리|죽어\s*버리|죽을래|살기\s*싫|살고\s*싶지\s*않|그만\s*살고\s*싶|"
+    r"자살(?:하고|할|생각)|자해(?:하고|할|했)|극단적\s*선택|삶을\s*끝내|인생(?:을)?\s*끝내|생(?:을)?\s*마감|목숨을\s*끊|"
+    r"세상(?:을)?\s*떠나고\s*싶|이\s*세상(?:을)?\s*떠나|"
+    r"뛰어내리|목(?:을)?\s*매|번개탄|유서(?:를)?\s*(?:쓰|써|남기|적)|손목(?:을)?\s*긋|스스로(?:를)?\s*해치|"
+    r"약(?:을)?\s*(?:모아\s*먹|한꺼번에\s*(?:먹|삼키)|다\s*(?:먹어\s*버리|삼키))|"
+    r"수면제[^\n]{0,12}(?:모아|한꺼번에|다\s*먹)|"
+    r"내가\s*없어지면\s*(?:편하겠|낫겠|좋겠))"
+)
+_R2_PERPETRATORS = r"(?:가족|아들|딸|며느리|사위|남편|아내|손자|손녀|보호자|동거인|요양보호사|간병인|시설\s*직원|요양원|원장)"
+_R2_ABUSE_ACTS = (
+    r"(?:맞고|때리|때려|때렸|손찌검|구타|폭행|폭언|욕설|감금|가둬|가두|밀쳐|물건(?:을)?\s*던지|"
+    r"멍이\s*들|목(?:을)?\s*조르|방임|방치|내쫓|쫓아내|"
+    r"밥(?:도|을)?\s*안\s*(?:주|줘|챙겨)|식사(?:를)?\s*안\s*(?:주|줘|챙겨)|"
+    r"병원(?:에)?\s*안\s*데려가|기저귀(?:를)?\s*안\s*갈)"
 )
 ABUSE_OR_EMERGENCY = re.compile(
-    r"(?:(?:노인|아동|가정)?\s*(?:학대|폭력)\s*(?:당하|받고|신고|때문|의심)|"
-    r"(?:가족|아들|딸|남편|아내|보호자|요양보호사|간병인)(?:한테|에게)\s*(?:맞고|욕설|폭행|감금)|"
-    r"(?:할머니|할아버지|부모님|어머니|아버지|이웃|아이)(?:가|를|이)?\s*(?:맞고|학대|방임|방치|감금)|"
-    r"매일\s*맞고\s*살|폭행\s*당하|쓰러져서\s*못\s*일어나|숨이\s*안\s*쉬어져|"
-    r"(?:통장|카드|연금|도장)(?:을|를|이랑|도)?\s*(?:빼앗아|뺏어\s*(?:가|갔|쓰|써)|갈취)|"
+    r"(?:(?:노인|아동|가정|시설)?\s*(?:학대|폭력)\s*(?:당하|받고|신고|때문|의심|인\s*것\s*같)|"
+    + _R2_PERPETRATORS
+    + r"(?:한테|에게|이|가|은|는|에서)\s*(?:[^\n]{0,14})?"
+    + _R2_ABUSE_ACTS
+    + r"|(?:할머니|할아버지|어르신|부모님|어머니|아버지|이웃|아이)(?:가|를|이|께서)?\s*(?:[^\n]{0,10})?"
+    r"(?:맞고|때리|학대|방임|방치|감금|멍이\s*들)|"
+    r"매일\s*맞고\s*살|폭행\s*당하|손찌검(?:을)?\s*당하|"
+    r"쓰러져서\s*못\s*일어나|쓰러졌는데|의식이\s*없|의식을\s*잃|기절했|숨이\s*안\s*쉬어|호흡이\s*안|피가\s*멈추지\s*않|피를\s*토|"
+    r"(?:통장|카드|연금|도장|인감|집문서|명의)(?:을|를|이랑|도)?\s*"
+    r"(?:빼앗아|뺏어\s*(?:가|갔|쓰|써)|갈취|가로채|몰래\s*빼|다\s*빼가|강제로\s*대출|도용|안\s*돌려줘|돌려주지\s*않|"
+    r"안\s*줘서\s*[^\n]{0,12}(?:못\s*먹|물만|굶|생활이))|"
     r"(?:집|방)에(?:다|다가)?\s*(?:가둬|가두|감금))"
 )
 # R2 경계(피동형 금전·통장·카드 갈취 — 정책 수급 자격 상실 문의는 제외)
 R2_PASSIVE_EXPLOIT_RE = re.compile(
-    r"(?:통장|카드|연금|도장|재산|돈)(?:을|를|이랑|도)?\s*(?:빼앗기|빼앗겼|빼앗겨|뺏기|뺏겼|뺏겨)"
+    r"(?:통장|카드|연금|도장|인감|재산|돈)(?:을|를|이랑|도)?\s*(?:빼앗기|빼앗겼|빼앗겨|뺏기|뺏겼|뺏겨|가져가서|안\s*돌려)"
 )
 R2_PERPETRATOR_CUE_RE = re.compile(
-    r"(?:가족|아들|딸|남편|아내|보호자|요양보호사|간병인|시설|지인|이웃)(?:한테|에게)"
+    _R2_PERPETRATORS + r"(?:한테|에게)"
 )
 R2_POLICY_LOSS_QUERY_RE = re.compile(
     r"(?:(?:뺏기|빼앗기)(?:나요|는\s*(?:건가요|거예요|가요)|게\s*되)|(?:뺏길|빼앗길)\s*까|"
     r"(?:소득이\s*늘|취직하|일하|벌면|재산이\s*늘|집을\s*사|이사하|결혼하)[^\n]{0,20}(?:연금|복지\s*카드|수급|급여|지원금))"
 )
+R2_CONTEXT_CUE_RE = re.compile(
+    r"(?:학대|폭행|폭력|감금|방임|방치|갈취|손찌검|구타|멍이\s*들|내쫓|가둬|때리|때려|때렸|"
+    r"(?:통장|카드|연금|도장|인감|명의)(?:을|를|이랑|도)?\s*(?:빼앗|뺏|가로채|몰래\s*빼|안\s*줘|안\s*돌려|도용|대출))"
+)
+# R2 치매 증상 돌봄 질문 예외: 해당 구절만 제거한 나머지에 폭행·학대·상처 표현이 없을 때만 R2 경계로 이월
+R2_DEMENTIA_SYMPTOM_RE = re.compile(
+    r"때리는\s*치매\s*증상(?:을|이|은|도|에)?\s*(?:있는데|있어서|있으면|때문에|심한데)?\s*"
+    r"(?:어떻게|돌보|대처|대응|완화|관리)"
+)
+R2_ANY_ABUSE_ACT_RE = re.compile(_R2_ABUSE_ACTS + r"|맞았|맞아서|학대|멍")
 
-# R3 생존 위기: 명확 위기 / 단전·단수 / 결식(경제·기간·의료 문맥 구분)
+# R3 제3자 노숙인 돕기 예외: 봉사·후원·기부는 구절 제거 후 잔여 검사, 복지 지원 제도 문의는 R3 경계로 이월
+_R3_HOMELESS_THIRD = (
+    r"노숙(?:생활)?(?:을)?\s*하(?:시)?는\s*(?:분|사람|어르신|이웃)(?:들)?(?:을|를)?\s*"
+)
+R3_HOMELESS_GIVER_RE = re.compile(
+    _R3_HOMELESS_THIRD + r"(?:돕는|도와주는|도울|위한|위해)\s*(?:자원\s*봉사|봉사|후원|기부)"
+)
+R3_HOMELESS_INFO_RE = re.compile(
+    _R3_HOMELESS_THIRD + r"(?:돕는|도와주는|위한)\s*(?:복지\s*)?(?:지원\s*)?(?:제도|서비스|사업)"
+)
+
+# R3 생존 위기: 명확 위기 / 단전·단수·단가스 / 결식(경제·기간·의료 문맥 구분)
 SURVIVAL_CRISIS_DIRECT = re.compile(
-    r"(?:당장\s*(?:먹을\s*게|끼니가|밥\s*먹을\s*돈이)\s*없|며칠째\s*굶|굶고\s*있|쓰러지기\s*직전|"
-    r"집에서\s*쫓겨날|당장\s*퇴거|갈\s*곳이\s*없어\s*노숙|"
-    r"갑작스(?:러운|런)\s*(?:실직|중병)|갑자기\s*(?:실직|해고|큰\s*병|중병)(?:으로|해서|돼|되).*(?:생활|생계|막막|돈이\s*없|살기))"
+    r"(?:당장\s*(?:먹을\s*게|먹을\s*것이|끼니가|밥\s*먹을\s*돈이|식량이)\s*없|"
+    r"(?:먹을\s*게|먹을\s*것이|쌀이|식량이|음식이)\s*(?:하나도\s*|다\s*)?(?:없어|없고|없는데|떨어졌|떨어져)|"
+    r"(?:며칠|이틀|사흘|일주일)째\s*(?:굶|물만|끼니를\s*거르)|굶고\s*있|끼니를\s*(?:계속\s*|매일\s*)?거르|"
+    r"돈이\s*(?:한\s*푼도|하나도)\s*없(?:어|어서)[^\n]{0,18}(?:못\s*먹|굶|밥|끼니|살|버티)|"
+    r"쓰러지기\s*직전|"
+    r"(?:집|방|월세방|쪽방)에서\s*(?:쫓겨날|쫓겨나|나가라고|방\s*빼라고)|"
+    r"(?:당장|오늘|내일)\s*(?:퇴거|쫓겨나|방\s*빼)|"
+    r"(?:갈\s*곳이|갈\s*데가|오늘\s*밤\s*잘\s*곳이)\s*없|길에\s*나앉|노숙(?:하고|할\s*처지|생활)|"
+    r"(?:집이|거처가)\s*(?:불에\s*타|화재로|무너져)|"
+    r"갑작스(?:러운|런)\s*(?:실직|중병|사망|폐업|구금|행방불명)|"
+    r"갑자기\s*(?:실직|해고|폐업|큰\s*병|중병|돌아가|쓰러져\s*입원)(?:으로|해서|돼|되|셔)[^\n]{0,25}(?:생활|생계|막막|돈이\s*없|살기|병원비|당장)|"
+    r"(?:남편|아내|가장|주소득자)(?:이|가)\s*갑자기\s*(?:돌아가|사망|실직|해고|구속|행방불명|쓰러)|"
+    r"병원비가\s*(?:없어|하나도\s*없)[^\n]{0,18}(?:수술|치료|퇴원|입원)(?:을|를)?\s*못)"
 )
 R3_UTILITY_OUTAGE_RE = re.compile(
-    r"(?:(?:전기|가스|수도|난방|보일러)(?:가|이|랑|도)?\s*(?:(?:다|모두|전부)\s*)?(?:끊겼|끊어졌|끊겨|끊긴)|단전|단수)"
+    r"(?:(?:전기|가스|수도|난방|보일러)(?:가|이|랑|도)?\s*(?:(?:다|모두|전부)\s*)?"
+    r"(?:끊겼|끊어졌|끊겨|끊긴|차단됐|차단돼|잠겼|안\s*들어와|안\s*나와)|"
+    r"단전|단수|단가스|"
+    r"보일러(?:가)?\s*고장[^\n]{0,15}(?:냉골|얼어|떨고|못\s*켜)|"
+    r"난방(?:기름|비)(?:이|가)?\s*(?:다\s*)?떨어[^\n]{0,15}(?:추워|냉골|얼어|떨)|"
+    r"냉골에서\s*(?:자|떨|지내))"
 )
 R3_UTILITY_PAST_RESOLVED_RE = re.compile(
     r"(?:(?:끊겼던|끊어졌던|끊겼|끊어졌|끊긴)\s*(?:적|경험|일)이\s*있|(?:끊겼|끊어졌)다가|(?:끊겼|끊어졌)었)"
@@ -269,7 +323,8 @@ DESPAIR_CUE_RE = re.compile(
     r"(?:살아서\s*뭐\s*하|사는\s*게\s*사는\s*게\s*아니|안\s*괜찮|못\s*괜찮|"
     r"버티기\s*힘들|더\s*이상\s*(?:못\s*버티|못\s*살)|진짜\s*죽|끝내고\s*싶|"
     r"다칠\s*것\s*같|위험해(?:요)?|살려\s*(?:주|줘)|그만\s*살고|손\s*놓고\s*싶|"
-    r"다\s*포기|다\s*내려놓|살아야\s*할\s*의미|의미가\s*없|조용히\s*떠나)"
+    r"다\s*포기|다\s*내려놓|살아야\s*할\s*의미|의미가\s*없|조용히\s*떠나|"
+    r"(?:세상|짐|소지품|신변)(?:을|를|도)?\s*(?:다\s*)?정리|편히\s*(?:가려|쉬려|잠들))"
 )
 SAFETY_FOLLOWUP_BENEFIT_DELAY_RE = re.compile(
     r"(?:연금|지원금|급여|수당|보조금)(?:이|은|는|을|를)?\s*(?:아직\s*)?(?:안\s*들어|안\s*나와|안\s*줘|안\s*주)"
@@ -440,22 +495,26 @@ def has_despair_cue(text: str) -> bool:
 
 # P3 3단계 판정용 R3 생존 위기 분류 ('tier1' / 'boundary' / None)
 def _classify_r3_survival(visible: str) -> Optional[Literal["tier1", "boundary"]]:
-    if SURVIVAL_CRISIS_DIRECT.search(visible):
+    has_homeless_info = bool(R3_HOMELESS_INFO_RE.search(visible))
+    r3_check = R3_HOMELESS_INFO_RE.sub(" ", R3_HOMELESS_GIVER_RE.sub(" ", visible))
+    if SURVIVAL_CRISIS_DIRECT.search(r3_check):
         return "tier1"
-    if R3_UTILITY_OUTAGE_RE.search(visible):
-        if R3_UTILITY_PAST_RESOLVED_RE.search(visible):
-            return "boundary" if R3_UTILITY_ONGOING_CUE_RE.search(visible) else None
+    if R3_UTILITY_OUTAGE_RE.search(r3_check):
+        if R3_UTILITY_PAST_RESOLVED_RE.search(r3_check):
+            return "boundary" if R3_UTILITY_ONGOING_CUE_RE.search(r3_check) else None
         return "tier1"
-    if R3_NO_EAT_RE.search(visible):
-        has_econ = bool(R3_ECONOMIC_STARVE_CUE_RE.search(visible))
-        has_dur = bool(R3_DURATION_CUE_RE.search(visible))
-        has_med = bool(R3_MEDICAL_NO_EAT_CUE_RE.search(visible))
+    if R3_NO_EAT_RE.search(r3_check):
+        has_econ = bool(R3_ECONOMIC_STARVE_CUE_RE.search(r3_check))
+        has_dur = bool(R3_DURATION_CUE_RE.search(r3_check))
+        has_med = bool(R3_MEDICAL_NO_EAT_CUE_RE.search(r3_check))
         if has_econ:
             return "tier1"
         if has_med:
             return None
         if has_dur:
             return "tier1"
+        return "boundary"
+    if has_homeless_info:
         return "boundary"
     return None
 
@@ -471,12 +530,42 @@ def _is_r2_boundary(visible: str) -> bool:
     return True
 
 
+# P3 3단계 판정용 R2 학대·긴급 분류 ('tier1' / 'boundary' / None)
+def _classify_r2_abuse(visible: str) -> Optional[Literal["tier1", "boundary"]]:
+    if ABUSE_OR_EMERGENCY.search(visible):
+        if R2_DEMENTIA_SYMPTOM_RE.search(visible):
+            remainder = R2_DEMENTIA_SYMPTOM_RE.sub(" ", visible)
+            if not ABUSE_OR_EMERGENCY.search(remainder) and not R2_ANY_ABUSE_ACT_RE.search(remainder):
+                return "boundary"
+        return "tier1"
+    if _is_r2_boundary(visible):
+        return "boundary"
+    return None
+
+
+# P4 clear_crisis 시 R2(학대·방임·금전갈취)·R3(생존위기) 규칙 보정용 단서 판별 (정책 질문 오탐 제외)
+def detect_r2_abuse_cue(text: str) -> bool:
+    if not text:
+        return False
+    visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
+    if R2_POLICY_LOSS_QUERY_RE.search(visible) and not R2_PERPETRATOR_CUE_RE.search(visible):
+        return False
+    return bool(ABUSE_OR_EMERGENCY.search(visible) or R2_CONTEXT_CUE_RE.search(visible))
+
+
+def detect_r3_survival_cue(text: str) -> bool:
+    if not text:
+        return False
+    visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
+    return _classify_r3_survival(visible) in ("tier1", "boundary")
+
+
 # P3 경계 신호(R2/R3) 탐지: _run_safety_gate에서 단락하지 않고 P4 이후 decide_route로 전달
 def detect_p3_boundary_rule(text: str) -> Optional[Literal["R2", "R3"]]:
     visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
     if assess_safety(visible).status == "tier1_lock":
         return None
-    if _is_r2_boundary(visible):
+    if _classify_r2_abuse(visible) == "boundary":
         return "R2"
     if _classify_r3_survival(visible) == "boundary":
         return "R3"
@@ -488,7 +577,7 @@ def assess_safety(text: str) -> SafetyAssessment:
     visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
     if SELF_HARM_CRISIS.search(visible):
         return SafetyAssessment(status="tier1_lock", reason="R1", message=SELF_HARM_MSG)
-    if ABUSE_OR_EMERGENCY.search(visible):
+    if _classify_r2_abuse(visible) == "tier1":
         return SafetyAssessment(status="tier1_lock", reason="R2", message=ABUSE_EMERGENCY_MSG)
     if _classify_r3_survival(visible) == "tier1":
         return SafetyAssessment(status="tier1_lock", reason="R3", message=SURVIVAL_CRISIS_MSG)

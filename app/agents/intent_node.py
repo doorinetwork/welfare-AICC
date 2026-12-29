@@ -9,7 +9,6 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-import httpx
 from langgraph.runtime import Runtime
 
 from app.agents.state import CounselState, TurnContext
@@ -17,7 +16,7 @@ from app.rag.debug import record_payload
 from app.rag.discovery import choice_name
 from app.rag.queries import resolve_program
 from app.schemas.intent import INFO_INTENTS, IntentAnalysisResult, WelfareSlots
-from app.services.intent_service import IntentService, build_standalone_query
+from app.services.intent_service import P4_RECOVERABLE_ERRORS, IntentService, build_standalone_query
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -112,7 +111,7 @@ def make_intent_node(intent_service: IntentService):
                 clarify_count=clarify_count,
                 **ctx_kwargs,
             )
-        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+        except P4_RECOVERABLE_ERRORS as exc:
             if not t3_candidate and not p3_boundary_rule:
                 raise
             logger.warning(

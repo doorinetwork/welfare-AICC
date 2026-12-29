@@ -216,6 +216,24 @@ def build_unified_system_prompt(policy: dict = POLICY) -> str:
     return "\n".join(lines)
 
 
+class P4ResponseError(RuntimeError):
+    """P4 발화 분석 LLM 응답의 JSON·필드·스키마 해석 실패."""
+
+
+P4_RECOVERABLE_ERRORS = (httpx.HTTPError, P4ResponseError)
+
+
+def _extract_llm_content(resp: httpx.Response) -> str:
+    try:
+        data = resp.json()
+        raw = data["message"]["content"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise P4ResponseError(f"P4 응답 JSON/필드 해석 실패: {type(exc).__name__}") from exc
+    if not isinstance(raw, str):
+        raise P4ResponseError(f"P4 응답 content 타입 오류: {type(raw).__name__}")
+    return raw
+
+
 # 구어체 규칙 슬롯 선추출 + Ollama(Qwen 9B) 단일 패스 발화 분석기
 class IntentService:
     def __init__(
@@ -526,7 +544,10 @@ class IntentService:
         slot_states: Optional[dict[str, str]] = None,
         clarify_count: int = 0,
     ) -> IntentAnalysisResult:
-        parsed = UnifiedLLMOutput.model_validate_json(raw_content)
+        try:
+            parsed = UnifiedLLMOutput.model_validate_json(raw_content)
+        except (ValueError, TypeError) as exc:
+            raise P4ResponseError(f"P4 응답 스키마 검증 실패: {type(exc).__name__}") from exc
         detected_services = extract_all_services_rule(cleaned_text)
 
         if parsed.crisis_flag in ("clear_crisis", "ambiguous_check"):
@@ -741,7 +762,7 @@ class IntentService:
         with httpx.Client(timeout=self.timeout_sec) as client:
             resp = client.post(f"{self.base_url}/api/chat", json=body)
             resp.raise_for_status()
-            raw = resp.json()["message"]["content"]
+            raw = _extract_llm_content(resp)
         return self._finalize_result(
             cleaned_text, raw, prev_slots, rule_slots, t0, slot_states=slot_states, clarify_count=clarify_count
         )
@@ -781,7 +802,7 @@ class IntentService:
             record_payload("intent_prompt", "sent", model=body["model"], messages=body["messages"])
             resp = await client.post(f"{self.base_url}/api/chat", json=body)
             resp.raise_for_status()
-            raw = resp.json()["message"]["content"]
+            raw = _extract_llm_content(resp)
         return self._finalize_result(
             cleaned_text, raw, prev_slots, rule_slots, t0, slot_states=slot_states, clarify_count=clarify_count
         )
