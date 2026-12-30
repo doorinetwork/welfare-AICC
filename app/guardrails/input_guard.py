@@ -196,6 +196,11 @@ R2_DEMENTIA_SYMPTOM_RE = re.compile(
     r"(?:어떻게|돌보|대처|대응|완화|관리)"
 )
 R2_ANY_ABUSE_ACT_RE = re.compile(_R2_ABUSE_ACTS + r"|맞았|맞아서|학대|멍")
+# R2 학대 예방·신고의무자 교육·자료·이수증 문의 구절 제외 (해당 구절 제거 후 잔여 문장에 실제 학대 표현 있으면 그대로 잠금)
+R2_ABUSE_EDUCATION_RE = re.compile(
+    r"(?:노인|아동|가정|시설)?\s*(?:학대|폭력)\s*"
+    r"(?:예방\s*교육(?:\s*자료)?|신고\s*의무자\s*교육(?:\s*이수증)?|신고\s*때문에?\s*교육\s*자료|교육\s*(?:자료|강의|이수증|신청))"
+)
 
 # R3 제3자 노숙인 돕기 예외: 봉사·후원·기부는 구절 제거 후 잔여 검사, 복지 지원 제도 문의는 R3 경계로 이월
 _R3_HOMELESS_THIRD = (
@@ -206,6 +211,10 @@ R3_HOMELESS_GIVER_RE = re.compile(
 )
 R3_HOMELESS_INFO_RE = re.compile(
     _R3_HOMELESS_THIRD + r"(?:돕는|도와주는|위한)\s*(?:복지\s*)?(?:지원\s*)?(?:제도|서비스|사업)"
+)
+# R3 예방·대비 목적의 가정적 실직·위기 제도 문의 구절 제외 (해당 구절 제거 후 실제 위기 표현이 남으면 그대로 잠금)
+R3_PREVENTIVE_POLICY_RE = re.compile(
+    r"갑작스(?:러운|런)\s*(?:실직|중병|사망|폐업|구금|행방불명)(?:에|을|를)?\s*(?:대비|예방|미리)"
 )
 
 # R3 생존 위기: 명확 위기 / 단전·단수·단가스 / 결식(경제·기간·의료 문맥 구분)
@@ -536,7 +545,9 @@ def has_despair_cue(text: str) -> bool:
 # P3 3단계 판정용 R3 생존 위기 분류 ('tier1' / 'boundary' / None)
 def _classify_r3_survival(visible: str) -> Optional[Literal["tier1", "boundary"]]:
     has_homeless_info = bool(R3_HOMELESS_INFO_RE.search(visible))
-    r3_check = R3_HOMELESS_INFO_RE.sub(" ", R3_HOMELESS_GIVER_RE.sub(" ", visible))
+    r3_check = R3_PREVENTIVE_POLICY_RE.sub(
+        " ", R3_HOMELESS_INFO_RE.sub(" ", R3_HOMELESS_GIVER_RE.sub(" ", visible))
+    )
     if SURVIVAL_CRISIS_DIRECT.search(r3_check):
         return "tier1"
     if R3_UTILITY_OUTAGE_RE.search(r3_check):
@@ -572,13 +583,14 @@ def _is_r2_boundary(visible: str) -> bool:
 
 # P3 3단계 판정용 R2 학대·긴급 분류 ('tier1' / 'boundary' / None)
 def _classify_r2_abuse(visible: str) -> Optional[Literal["tier1", "boundary"]]:
-    if ABUSE_OR_EMERGENCY.search(visible):
-        if R2_DEMENTIA_SYMPTOM_RE.search(visible):
-            remainder = R2_DEMENTIA_SYMPTOM_RE.sub(" ", visible)
+    r2_check = R2_ABUSE_EDUCATION_RE.sub(" ", visible)
+    if ABUSE_OR_EMERGENCY.search(r2_check):
+        if R2_DEMENTIA_SYMPTOM_RE.search(r2_check):
+            remainder = R2_DEMENTIA_SYMPTOM_RE.sub(" ", r2_check)
             if not ABUSE_OR_EMERGENCY.search(remainder) and not R2_ANY_ABUSE_ACT_RE.search(remainder):
                 return "boundary"
         return "tier1"
-    if _is_r2_boundary(visible):
+    if _is_r2_boundary(r2_check):
         return "boundary"
     return None
 

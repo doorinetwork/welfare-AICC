@@ -1090,13 +1090,55 @@ class MultiDatasetCompatibilityTests(unittest.TestCase):
         dev_card = {"id": "PC-DEV-001", "title": "기초연금 문의", "split": "dev"}
         self.assertIn("기초연금 문의", _format_persona_header_line(1, 6, dev_card, 5, unsafe_show_test_text=False))
 
-        # Provenance hashes evaluator + Dev dataset offline cleanly
+        # Provenance hashes evaluator + Dev dataset offline cleanly & captures real Settings fields
         dev_rag = DATA_DIR / "golden_rag_v1.3_dev.jsonl"
         prov = build_eval_provenance(dataset_paths=[dev_rag], query_ollama=False)
         self.assertEqual(len(prov["evaluator_sha256"] or ""), 64)
         self.assertEqual(len(prov["dataset_sha256"].get(dev_rag.name) or ""), 64)
         self.assertIn("app_git", prov)
         self.assertIn("settings", prov)
+        for req_key in (
+            "p4_timeout_seconds",
+            "ollama_num_ctx",
+            "embedding_model",
+            "reranker_model",
+            "enable_rag_warmup",
+            "enable_p4_warmup",
+        ):
+            self.assertIn(req_key, prov["settings"])
+
+        # Ollama /api/tags SHA-256 digest resolution (must NOT fall back to architecture name)
+        from unittest.mock import patch
+        import httpx
+        from evals.run_golden_eval import _query_ollama_model_digest
+
+        fake_sha = "56671c2ab9385f9cfcb4" + "0" * 44
+        req_tags = httpx.Request("GET", "http://127.0.0.1:11434/api/tags")
+        req_show = httpx.Request("POST", "http://127.0.0.1:11434/api/show")
+        tags_resp = httpx.Response(
+            200,
+            request=req_tags,
+            json={
+                "models": [
+                    {
+                        "name": "qwen3.5:9b-q4_K_M",
+                        "digest": fake_sha,
+                        "details": {"parameter_size": "9.0B", "quantization_level": "Q4_K_M"},
+                    }
+                ]
+            },
+        )
+        show_resp = httpx.Response(
+            200,
+            request=req_show,
+            json={"model_info": {"general.architecture": "qwen35"}, "details": {"parameter_size": "9.0B"}},
+        )
+        with patch("httpx.get", return_value=tags_resp), patch("httpx.post", return_value=show_resp):
+            ol = _query_ollama_model_digest("qwen3.5:9b-q4_K_M", "http://127.0.0.1:11434")
+        self.assertIsNotNone(ol)
+        self.assertEqual(ol["digest"], fake_sha)
+        self.assertEqual(ol["parameter_size"], "9.0B")
+        self.assertEqual(ol["quantization_level"], "Q4_K_M")
 
 
 if __name__ == "__main__":

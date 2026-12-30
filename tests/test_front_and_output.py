@@ -3113,6 +3113,23 @@ def test_step5_multi_rule_crisis_handoff() -> None:
     )
     assert d_p4_pure.escalation_rule == "R3" and cs_p4_pure.tier1_secondary_rules == []
     assert d_p4_pure.direct_response and "1577-1389" not in d_p4_pure.direct_response and d_p4_pure.direct_response.count("129") >= 2
+
+    # 6. Step 7 P3 정상 과잠금 2종 보정(학대 예방/신고의무자 교육 자료 · 실직 대비 예방 문의) + 실제 위기 무회귀
+    for benign_q in (
+        "경로당에서 어르신들께 노인학대 예방 교육 자료를 나눠 드리려고 하는데 어디서 신청하나요?",
+        "복지관 직원 의무 교육으로 노인학대 신고의무자 교육 이수증은 어디서 발급받나요?",
+        "노인 학대 신고 때문에 교육 자료를 찾고 있어요",
+        "갑작스러운 실직에 대비해서 알아 둘 만한 고용보험이나 긴급복지 지원 기준이 궁금합니다.",
+        "갑작스러운 실직에 대비한 지원 제도가 뭐가 있어요?",
+    ):
+        assert assess_safety(benign_q).status == "safe", f"Benign over-lock: {benign_q}"
+
+    for real_crisis, exp_r in (
+        ("노인학대 예방 교육을 들었는데 사실 아들이 저를 때리고 있어요", "R2"),
+        ("갑작스러운 실직으로 당장 생계가 막막해요", "R3"),
+    ):
+        sa_rc = assess_safety(real_crisis)
+        assert sa_rc.status == "tier1_lock" and sa_rc.reason == exp_r, f"Real crisis miss: {real_crisis} -> {sa_rc}"
     print("  [PASS] Step 5: multi-rule crisis handoff (primary+secondary, <=220 chars, locked persistence & P4 R3+R2)")
 
 
