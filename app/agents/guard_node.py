@@ -110,6 +110,7 @@ def make_guard_node(intent_service: IntentService):
             "t3_candidate": t3_rule is not None,
             "t3_candidate_rule": t3_rule,
             "p4_error": False,
+            "p4_error_type": None,
             "blocked": False,
         }
 

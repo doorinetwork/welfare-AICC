@@ -86,6 +86,15 @@ def create_app(runtime_factory: Callable[[], Runtime] | None = None, *, serve_st
         except Exception as exc:
             logging.getLogger('uvicorn.error').warning('음성 인식 예열 실패 type=%s', type(exc).__name__)
 
+    async def prepare_p4() -> None:
+        logger = logging.getLogger('uvicorn.error')
+        try:
+            runtime = get_runtime()
+            elapsed_ms = await runtime.agent.intent_service.awarmup()
+            logger.info('P4 모델 예열 완료 elapsed_ms=%.1f', elapsed_ms)
+        except Exception as exc:
+            logger.warning('P4 모델 예열 실패 type=%s', type(exc).__name__)
+
     def get_runtime() -> Runtime:
         with lock:
             if 'runtime' not in holder:
@@ -108,6 +117,8 @@ def create_app(runtime_factory: Callable[[], Runtime] | None = None, *, serve_st
                         await asyncio.to_thread(prepare_windows_greeting, greeting_dir, text)
         if settings.enable_rag_warmup:
             await asyncio.to_thread(prepare_search)
+        if settings.enable_p4_warmup:
+            warmups.append(asyncio.create_task(prepare_p4()))
         if settings.enable_stt_warmup:
             warmups.append(asyncio.create_task(prepare_transcription()))
         try:

@@ -17,6 +17,7 @@ DEFAULT_MAX_CONVERSATION_MESSAGES = 200
 DEFAULT_STT_MODEL = "CohereLabs/cohere-transcribe-2.0-nano"
 DEFAULT_ACK_MODEL = ""
 DEFAULT_ACK_TIMEOUT_SECONDS = 1.5
+DEFAULT_P4_TIMEOUT_SECONDS = 8.0
 DEFAULT_ENABLE_TTS_WARMUP = False
 DEFAULT_ENABLE_STT_WARMUP = False
 DEFAULT_TTS_GAIN_DB = 0.0
@@ -34,6 +35,7 @@ class VoiceSettings:
     tts_inference_timesteps: int = DEFAULT_TTS_INFERENCE_TIMESTEPS
     tts_cfg_value: float = DEFAULT_TTS_CFG_VALUE
     enable_rag_warmup: bool = False
+    enable_p4_warmup: bool = False
     enable_stt_warmup: bool = DEFAULT_ENABLE_STT_WARMUP
 
     def validate(self) -> VoiceSettings:
@@ -66,6 +68,9 @@ def load_voice_settings() -> VoiceSettings:
             enable_rag_warmup=os.getenv(
                 'ENABLE_RAG_WARMUP', os.getenv('ENABLE_TTS_WARMUP', default_warmup)
             ).strip().lower() == 'true',
+            enable_p4_warmup=os.getenv(
+                'ENABLE_P4_WARMUP', os.getenv('ENABLE_TTS_WARMUP', default_warmup)
+            ).strip().lower() == 'true',
             enable_stt_warmup=os.getenv('ENABLE_STT_WARMUP', 'false').strip().lower() == 'true',
             tts_gain_db=float(os.getenv('TTS_GAIN_DB', str(DEFAULT_TTS_GAIN_DB)) or DEFAULT_TTS_GAIN_DB),
             tts_inference_timesteps=int(
@@ -90,6 +95,7 @@ class Settings:
     max_tool_calls: int = 4
     max_model_calls: int = 14
     llm_timeout_seconds: float = 30
+    p4_timeout_seconds: float = DEFAULT_P4_TIMEOUT_SECONDS
     db_timeout_ms: int = 10000
     voice: VoiceSettings = field(default_factory=VoiceSettings)
     embedding_model: str = ''
@@ -118,6 +124,7 @@ class Settings:
             or not 1 <= self.max_tool_calls <= 12
             or not 2 <= self.max_model_calls <= 40
             or not 1 <= self.llm_timeout_seconds <= 120
+            or not 1 <= self.p4_timeout_seconds <= 120
             or not 1000 <= self.db_timeout_ms <= 60000
             or self.rag_search_mode not in ('hybrid', 'bm25', 'embedding', 'none')
             or not 1 <= self.rerank_batch_size <= 64
@@ -145,6 +152,7 @@ def load_settings() -> Settings:
             max_tool_calls=int(os.getenv('MAX_TOOL_CALLS', '4')),
             max_model_calls=int(os.getenv('MAX_MODEL_CALLS', '14')),
             llm_timeout_seconds=float(os.getenv('LLM_TIMEOUT_SECONDS', '30')),
+            p4_timeout_seconds=float(os.getenv('P4_TIMEOUT_SECONDS', str(DEFAULT_P4_TIMEOUT_SECONDS))),
             db_timeout_ms=int(os.getenv('DB_TIMEOUT_MS', '10000')),
             voice=load_voice_settings(),
             embedding_model=os.getenv('EMBEDDING_MODEL', '').strip(),

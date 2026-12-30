@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -22,6 +23,7 @@ from app.core.settings import (
     DEFAULT_LLM_MODEL,
     DEFAULT_OLLAMA_BASE_URL,
     DEFAULT_OLLAMA_NUM_CTX,
+    DEFAULT_P4_TIMEOUT_SECONDS,
 )
 from app.guardrails.output_guard import FORBIDDEN_SLOT_REQUEST
 from app.schemas.call_state import normalize_slot_key
@@ -221,6 +223,16 @@ class P4ResponseError(RuntimeError):
 
 
 P4_RECOVERABLE_ERRORS = (httpx.HTTPError, P4ResponseError)
+_P4_MIN_RETRY_REMAINING_SEC = 0.2
+
+
+def _is_retryable_p4_http_error(exc: httpx.HTTPError) -> bool:
+    """연결 실패와 5xx 응답만 1회 재시도 허용 (시간 초과·4xx·파싱 오류는 즉시 폴백)."""
+    if isinstance(exc, (httpx.ConnectError, httpx.RemoteProtocolError)):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        return 500 <= exc.response.status_code < 600
+    return False
 
 
 def _extract_llm_content(resp: httpx.Response) -> str:
@@ -257,7 +269,15 @@ class IntentService:
         self.keep_alive = (
             settings.ollama_keep_alive if settings and hasattr(settings, "ollama_keep_alive") else None
         )
-        self.timeout_sec = timeout_sec or (settings.llm_timeout_seconds if settings else 30.0)
+        self.timeout_sec = (
+            timeout_sec
+            if timeout_sec is not None
+            else (
+                settings.p4_timeout_seconds
+                if settings and hasattr(settings, "p4_timeout_seconds")
+                else DEFAULT_P4_TIMEOUT_SECONDS
+            )
+        )
         self.policy = policy or load_intent_policy()
         self.fast_classifier = fast_classifier
         self.enable_fast_classifier = bool(settings.enable_fast_classifier) if settings else False
@@ -759,15 +779,33 @@ class IntentService:
             prev_user_utterance=prev_user_utterance,
         )
         body = self._build_request_body(payload)
-        with httpx.Client(timeout=self.timeout_sec) as client:
-            resp = client.post(f"{self.base_url}/api/chat", json=body)
-            resp.raise_for_status()
-            raw = _extract_llm_content(resp)
+        deadline_sec = float(self.timeout_sec)
+        deadline = time.monotonic() + deadline_sec
+        raw = ""
+        for attempt in range(2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise P4ResponseError(f"P4 총시간 마감 초과({deadline_sec:.1f}s)")
+            req_timeout = httpx.Timeout(remaining, connect=min(2.0, remaining))
+            try:
+                with httpx.Client(timeout=req_timeout) as client:
+                    resp = client.post(f"{self.base_url}/api/chat", json=body)
+                    resp.raise_for_status()
+                    raw = _extract_llm_content(resp)
+                break
+            except httpx.HTTPError as exc:
+                if (
+                    attempt == 0
+                    and _is_retryable_p4_http_error(exc)
+                    and (deadline - time.monotonic()) > _P4_MIN_RETRY_REMAINING_SEC
+                ):
+                    continue
+                raise
         return self._finalize_result(
             cleaned_text, raw, prev_slots, rule_slots, t0, slot_states=slot_states, clarify_count=clarify_count
         )
 
-    # 비동기 방식 발화 분석 (FastAPI SSE 스트리밍 엔드포인트용)
+    # 비동기 방식 발화 분석 (FastAPI SSE 스트리밍 에이전트용 — 재시도 포함 단일 총시간 마감 적용)
     async def aanalyze(
         self,
         cleaned_text: str,
@@ -798,11 +836,44 @@ class IntentService:
             prev_user_utterance=prev_user_utterance,
         )
         body = self._build_request_body(payload)
-        async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-            record_payload("intent_prompt", "sent", model=body["model"], messages=body["messages"])
-            resp = await client.post(f"{self.base_url}/api/chat", json=body)
-            resp.raise_for_status()
-            raw = _extract_llm_content(resp)
+        deadline_sec = float(self.timeout_sec)
+        deadline = time.monotonic() + deadline_sec
+        raw = ""
+        try:
+            async with asyncio.timeout(deadline_sec):
+                for attempt in range(2):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("P4 total deadline exceeded")
+                    req_timeout = httpx.Timeout(remaining, connect=min(2.0, remaining))
+                    try:
+                        async with httpx.AsyncClient(timeout=req_timeout) as client:
+                            record_payload("intent_prompt", "sent", model=body["model"], messages=body["messages"])
+                            resp = await client.post(f"{self.base_url}/api/chat", json=body)
+                            resp.raise_for_status()
+                            raw = _extract_llm_content(resp)
+                        break
+                    except httpx.HTTPError as exc:
+                        if (
+                            attempt == 0
+                            and _is_retryable_p4_http_error(exc)
+                            and (deadline - time.monotonic()) > _P4_MIN_RETRY_REMAINING_SEC
+                        ):
+                            continue
+                        raise
+        except TimeoutError as exc:
+            raise P4ResponseError(f"P4 총시간 마감 초과({deadline_sec:.1f}s)") from exc
         return self._finalize_result(
             cleaned_text, raw, prev_slots, rule_slots, t0, slot_states=slot_states, clarify_count=clarify_count
         )
+
+    # 서버 기동 시 P4(Ollama) 모델 예열 — 첫 통화 콜드 스타트 방지용 (생성 토큰 0)
+    async def awarmup(self, *, timeout_sec: float = 30.0) -> float:
+        t0 = time.perf_counter()
+        body: dict = {"model": self.model, "messages": [], "stream": False}
+        if self.keep_alive is not None:
+            body["keep_alive"] = self.keep_alive
+        async with httpx.AsyncClient(timeout=timeout_sec) as client:
+            resp = await client.post(f"{self.base_url}/api/chat", json=body)
+            resp.raise_for_status()
+        return (time.perf_counter() - t0) * 1000.0
