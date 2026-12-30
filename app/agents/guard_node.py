@@ -13,11 +13,17 @@ from langgraph.runtime import Runtime
 
 from app.agents.state import CounselState, TurnContext
 from app.guardrails import GuardrailError
+from app.guardrails.input_guard import detect_p3_boundary_rule
 from app.rag.debug import record_payload
 from app.schemas.call_state import CallState
 from app.schemas.intent import birth_year_age_question
 from app.services.intent_service import IntentService
-from app.services.pipeline_router import UNKNOWN_REPLY_RE, _run_safety_gate
+from app.services.pipeline_router import (
+    UNKNOWN_REPLY_RE,
+    _run_safety_gate,
+    detect_t3_candidate_rule,
+    infer_missing_slots_from_question,
+)
 
 
 def make_guard_node(intent_service: IntentService):
@@ -29,10 +35,12 @@ def make_guard_node(intent_service: IntentService):
         call_state = ctx.call_state
         call_state.next_turn()
         slots_before = call_state.compact_slots()
+        was_safety_check = bool(call_state.pending_safety_check)
+        safety_check_rule = call_state.pending_safety_rule if was_safety_check else None
         record_payload("raw_input", "received", text=ctx.question)
 
         try:
-            cleaned_text, pii_masked, pii_notice, early = _run_safety_gate(
+            cleaned_text, pii_masked, pii_notice, early, followup_outcome = _run_safety_gate(
                 ctx.question,
                 call_state,
                 intent_service.policy,
@@ -78,15 +86,30 @@ def make_guard_node(intent_service: IntentService):
             return {"cleaned_text": cleaned_text, "blocked": True, "final_answer": reply}
 
         # 원칙 3: 직전 되묻기에 '모름'으로 답한 슬롯은 unknown 확정 처리
-        if call_state is not None and call_state.last_missing_slots and UNKNOWN_REPLY_RE.search(cleaned_text):
-            call_state.mark_slots_unknown(call_state.last_missing_slots)
-            call_state.last_missing_slots = []
+        if call_state is not None and UNKNOWN_REPLY_RE.search(cleaned_text):
+            asked_slots = list(call_state.last_missing_slots)
+            if not asked_slots and not was_safety_check:
+                asked_slots = infer_missing_slots_from_question(
+                    call_state.pending_followup_question or call_state.last_assistant_reply
+                )
+            if asked_slots:
+                call_state.mark_slots_unknown(asked_slots)
+                call_state.last_missing_slots = []
 
+        t3_rule = detect_t3_candidate_rule(cleaned_text, call_state, intent_service.policy)
+        p3_boundary_rule = None if was_safety_check else detect_p3_boundary_rule(cleaned_text)
         return {
             "cleaned_text": cleaned_text,
             "pii_masked": pii_masked,
             "pii_notice": pii_notice,
             "slots_before": slots_before,
+            "was_safety_check": was_safety_check,
+            "safety_check_rule": safety_check_rule,
+            "safety_followup_outcome": followup_outcome,
+            "p3_boundary_rule": p3_boundary_rule,
+            "t3_candidate": t3_rule is not None,
+            "t3_candidate_rule": t3_rule,
+            "p4_error": False,
             "blocked": False,
         }
 

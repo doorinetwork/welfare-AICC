@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from langgraph.runtime import Runtime
@@ -15,7 +16,9 @@ from app.rag.debug import record_payload
 from app.rag.discovery import choice_name
 from app.rag.queries import resolve_program
 from app.schemas.intent import INFO_INTENTS, IntentAnalysisResult, WelfareSlots
-from app.services.intent_service import IntentService, build_standalone_query
+from app.services.intent_service import P4_RECOVERABLE_ERRORS, IntentService, build_standalone_query
+
+logger = logging.getLogger("uvicorn.error")
 
 
 def make_intent_node(intent_service: IntentService):
@@ -27,8 +30,11 @@ def make_intent_node(intent_service: IntentService):
         slots_before_resolution = effective_prev
         slot_states = call_state.slot_states if call_state is not None else None
         clarify_count = call_state.clarify_count if call_state is not None else 0
+        t3_candidate = bool(state.get("t3_candidate"))
+        t3_candidate_rule = state.get("t3_candidate_rule")
+        p3_boundary_rule = state.get("p3_boundary_rule")
         choices = call_state.service_choices if call_state else None
-        if choices and call_state.last_missing_slots == ["service_name"]:
+        if choices and not t3_candidate and not p3_boundary_rule and call_state.last_missing_slots == ["service_name"]:
             if ctx.call_mode:
                 reply = "".join(cleaned_text.split()).rstrip(".!?")
                 if reply in {"다시요", "다시말해주세요", "다시말씀해주세요", "뭐라고요", "잘못들었어요"} or (
@@ -65,12 +71,68 @@ def make_intent_node(intent_service: IntentService):
             slot_states=dict(slot_states or {}),
         )
 
-        analysis = await intent_service.aanalyze(
-            cleaned_text,
-            prev_slots=effective_prev,
-            slot_states=slot_states,
-            clarify_count=clarify_count,
-        )
+        was_safety_check = bool(state.get("was_safety_check"))
+        ctx_kwargs: dict[str, Any] = {}
+        if not was_safety_check:
+            prev_intent = call_state.last_intent if call_state is not None else None
+            pending_q: str | None = None
+            if call_state is not None:
+                if call_state.pending_followup_question:
+                    pending_q = call_state.pending_followup_question
+                elif call_state.last_assistant_reply and "?" in call_state.last_assistant_reply:
+                    pending_q = call_state.last_assistant_reply
+            if pending_q is None and ctx.history:
+                for role, content in reversed(ctx.history):
+                    if role == "assistant":
+                        if "?" in content:
+                            pending_q = content
+                        break
+            prev_user: str | None = None
+            if pending_q and ctx.history:
+                for role, content in reversed(ctx.history):
+                    if role == "user":
+                        prev_user = content
+                        break
+            if prev_intent:
+                ctx_kwargs["prev_intent"] = prev_intent
+            if pending_q:
+                ctx_kwargs["pending_followup_question"] = pending_q
+            if prev_user:
+                ctx_kwargs["prev_user_utterance"] = prev_user
+
+        if t3_candidate or p3_boundary_rule:
+            ctx_kwargs["skip_fast_path"] = True
+
+        try:
+            analysis = await intent_service.aanalyze(
+                cleaned_text,
+                prev_slots=effective_prev,
+                slot_states=slot_states,
+                clarify_count=clarify_count,
+                **ctx_kwargs,
+            )
+        except P4_RECOVERABLE_ERRORS as exc:
+            if not t3_candidate and not p3_boundary_rule:
+                raise
+            logger.warning(
+                "p4_error_fallback request_id=%s t3_candidate=%s p3_boundary_rule=%s error=%s",
+                ctx.request_id, t3_candidate, p3_boundary_rule, type(exc).__name__,
+            )
+            record_payload(
+                "p4_error_fallback",
+                "triggered",
+                t3_candidate=t3_candidate,
+                t3_candidate_rule=t3_candidate_rule,
+                p3_boundary_rule=p3_boundary_rule,
+                error=type(exc).__name__,
+            )
+            analysis = IntentAnalysisResult(
+                cleaned_text=cleaned_text,
+                intent="ctrl.agent" if t3_candidate else "ask.explore",
+                sentiment="angry" if t3_candidate_rule == "R10" else "neutral",
+                analysis_source="safety_guard",
+            )
+            return {"analysis": analysis, "p4_error": True, "context_resolution": "p4_error"}
         if program and analysis.intent in INFO_INTENTS and analysis.crisis_flag == "none":
             analysis.slots = analysis.slots.model_copy(update={"service_name": program})
             analysis.pair_id = f"{analysis.intent}:{program}"

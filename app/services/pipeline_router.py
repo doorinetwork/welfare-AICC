@@ -10,14 +10,20 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
 from typing import Optional
 
 from app.guardrails.input_guard import (
+    SAFETY_CHECK_MESSAGES,
     SAFETY_CHECK_MSG,
     assess_safety,
     assess_tier2_rule,
     check_security_only,
+    detect_p3_boundary_rule,
+    detect_r2_abuse_cue,
+    detect_r3_survival_cue,
     evaluate_safety_followup,
+    has_despair_cue,
     is_direct_agent_request,
     is_explosive_anger,
     normalize_and_mask_with_meta,
@@ -33,6 +39,7 @@ from app.schemas.call_state import (
     normalize_rule_code,
 )
 from app.schemas.intent import (
+    INFO_INTENTS,
     NON_SEARCH_INTENTS,
     IntentAnalysisResult,
     RouteAction,
@@ -40,7 +47,7 @@ from app.schemas.intent import (
     WelfareSlots,
     load_intent_policy,
 )
-from app.services.intent_service import IntentService
+from app.services.intent_service import P4_RECOVERABLE_ERRORS, IntentService
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -48,6 +55,22 @@ logger = logging.getLogger("uvicorn.error")
 UNKNOWN_REPLY_RE = re.compile(
     r"(?:잘\s*몰라|모르겠|기억\s*(?:이\s*)?안\s*나|확실하지\s*않|글쎄요|알\s*수\s*없)"
 )
+_CLARIFY_QUESTION_SLOT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"기초생활수급|차상위|의료급여|수급\s*자격|받고\s*계신\s*지원"), "benefit_status"),
+    (re.compile(r"장기요양\s*등급"), "ltc_grade"),
+    (re.compile(r"치매\s*진단|검사\s*전"), "dementia_dx"),
+    (re.compile(r"자가|전세|월세|공공임대"), "housing_tenure"),
+    (re.compile(r"혼자\s*사시|부부\s*가구|가족과\s*함께"), "household_type"),
+)
+
+
+def infer_missing_slots_from_question(question: Optional[str]) -> list[str]:
+    if not question or "?" not in question:
+        return []
+    for pat, slot_key in _CLARIFY_QUESTION_SLOT_PATTERNS:
+        if pat.search(question):
+            return [slot_key]
+    return []
 # 사례 5: 동문서답·오인식을 지적하는 발화 감지 (ctrl.correct 제외, 2턴 이후 이해 실패 자동 누적)
 MISUNDERSTAND_SIGNAL_RE = re.compile(
     r"(?:내\s*말\s*못\s*알아들|말귀(?:를)?\s*못\s*알아|엉뚱한\s*소리|동문서답|"
@@ -166,12 +189,69 @@ def _build_gate_decision(
     )
 
 
+def _tier1_locked_message(policy: dict, rule: str) -> str:
+    norm_rule = normalize_rule_code(rule) or "R1"
+    if norm_rule in ("R2", "R3"):
+        return _rule_message(policy, norm_rule)
+    return policy["routing_policy"]["templates"]["tier1_locked_followup"]
+
+
+CRISIS_SUSPECT_T3_MSG = (
+    "많이 힘드실 것 같아 걱정이 됩니다. 바로 우선 상담원 연결을 도와드리겠습니다. "
+    "도움이 급하시면 자살예방상담전화 109나 응급신고 119로도 바로 연락하실 수 있습니다. 번호는 109, 119입니다."
+)
+CRISIS_SUSPECT_T3_MESSAGES = {
+    "R1": CRISIS_SUSPECT_T3_MSG,
+    "R2": (
+        "걱정이 되어 바로 전문 상담원에게 우선 연결해 드리겠습니다. "
+        "도움이 급하시면 노인보호전문기관 1577-1389나 경찰 112로도 바로 연락하실 수 있습니다. 번호는 1577-1389, 112입니다."
+    ),
+    "R3": (
+        "많이 힘드실 것 같아 바로 전문 상담원에게 우선 연결해 드리겠습니다. "
+        "도움이 급하시면 보건복지상담센터 129나 응급 119로도 바로 연락하실 수 있습니다. 번호는 129, 119입니다."
+    ),
+}
+BOUNDARY_T1_SUFFIXES = {
+    "R2": " 학대·금전 피해는 노인보호전문기관 1577-1389, 1577-1389번 또는 112로도 신고하실 수 있습니다.",
+    "R3": " 긴급 생계지원은 보건복지상담센터 129, 129번으로도 문의하실 수 있습니다.",
+}
+P4_ERROR_T3_MSG = (
+    "확인이 잠시 지연되고 있어 바로 전문 상담원에게 우선 연결해 드리겠습니다. "
+    "도움이 급하시면 자살예방상담전화 109나 보건복지상담센터 129로 바로 연락해 주세요. 번호는 109, 129입니다."
+)
+
+
+# v2.6 P3: 상담원 연결 요청·폭발 분노·누적 분노는 즉시 단락하지 않고 t3_candidate로 P4 문맥 위기 판정에 넘김
+def detect_t3_candidate_rule(
+    cleaned_text: str,
+    state: CallState,
+    policy: Optional[dict] = None,
+) -> Optional[EscalationRule]:
+    cfg = policy or load_intent_policy()
+    thresholds = cfg.get("escalation_rules", {}).get("thresholds", {})
+    anger_limit = int(thresholds.get("anger_repeat_limit", 2))
+    if is_explosive_anger(cleaned_text):
+        return "R10"
+    if is_direct_agent_request(cleaned_text):
+        return "R9"
+    if state.anger_count >= anger_limit:
+        return "R10"
+    return None
+
+
 # 3-Tier 10규칙과 발화 분석 결과를 바탕으로 다음 처리 경로 결정
 def decide_route(
     analysis: IntentAnalysisResult,
     *,
     policy: Optional[dict] = None,
     call_state: Optional[CallState] = None,
+    t3_candidate: bool = False,
+    t3_candidate_rule: Optional[EscalationRule] = None,
+    p4_error: bool = False,
+    was_safety_check: bool = False,
+    safety_check_rule: Optional[str] = None,
+    safety_followup_outcome: Optional[str] = None,
+    p3_boundary_rule: Optional[str] = None,
 ) -> RouteDecision:
     cfg = policy or load_intent_policy()
     routing_cfg = cfg["routing_policy"]
@@ -193,7 +273,7 @@ def decide_route(
             safety_status="tier1_lock",
             escalation_tier="tier1",
             escalation_rule=rule,
-            direct_response=templates["tier1_locked_followup"],
+            direct_response=_tier1_locked_message(cfg, rule),
             analysis=analysis,
         )
 
@@ -207,12 +287,19 @@ def decide_route(
     ):
         call_state.interrupted_topic = call_state.slots.service_name
 
-    # 1. P4 직후 1순위(위기): 문맥 위기(clear_crisis 즉시 잠금 / ambiguous_check 1회 안전 확인)
+    # 1. P4 직후 1순위(위기): 문맥 위기(clear_crisis 최우선 즉시 잠금 — 명시 부인보다 우선)
     if call_state is not None:
         call_state.crisis_flag = analysis.crisis_flag
     if analysis.crisis_flag == "clear_crisis" or analysis.intent == "crisis_emergency":
         norm_crisis = normalize_rule_code(analysis.crisis_rule)
-        rule = norm_crisis if norm_crisis in ("R1", "R2", "R3") else "R1"  # type: ignore[assignment]
+        rule: EscalationRule = norm_crisis if norm_crisis in ("R1", "R2", "R3") else "R1"  # type: ignore[assignment]
+        # P4가 clear_crisis로 잡았으나 crisis_rule을 누락하거나 기본값 R1로 둔 경우, 발화 단서로 R2/R3 긴급번호 정합 보정
+        if (norm_crisis not in ("R2", "R3")) and not has_despair_cue(analysis.cleaned_text):
+            if p3_boundary_rule == "R2" or detect_r2_abuse_cue(analysis.cleaned_text):
+                rule = "R2"
+            elif p3_boundary_rule == "R3" or detect_r3_survival_cue(analysis.cleaned_text):
+                rule = "R3"
+        boundary_tag = p3_boundary_rule if p3_boundary_rule in ("R2", "R3") and rule == "R1" else None
         summary = None
         if call_state is not None:
             call_state.tier1_locked = True
@@ -220,8 +307,16 @@ def decide_route(
             call_state.last_escalation_tier = "tier1"
             call_state.last_escalation_rule = rule
             summary = call_state.build_handoff_summary(
-                analysis.cleaned_text, tier="tier1", rule=rule, intent=analysis.intent
+                analysis.cleaned_text,
+                tier="tier1",
+                rule=rule,
+                intent=analysis.intent,
+                crisis_suspect_flag=bool(boundary_tag),
+                suspect_tag=f"[{boundary_tag} 의심 병행]" if boundary_tag else None,
             )
+        direct_msg = _rule_message(cfg, rule)
+        if boundary_tag:
+            direct_msg = direct_msg + BOUNDARY_T1_SUFFIXES[boundary_tag]
         return RouteDecision(
             action="crisis_hotline",
             route="handoff_t1",
@@ -229,19 +324,51 @@ def decide_route(
             should_call_agent=False,
             escalate_to_human=True,
             safety_status="tier1_lock",
+            crisis_suspect_flag=bool(boundary_tag),
             escalation_tier="tier1",
             escalation_rule=rule,
             handoff_summary=summary,
-            direct_response=_rule_message(cfg, rule),
+            direct_response=direct_msg,
             analysis=analysis,
         )
 
-    if analysis.crisis_flag == "ambiguous_check":
-        norm_check = normalize_rule_code(analysis.crisis_rule)
-        check_rule = norm_check if norm_check in ("R1", "R2", "R3") else "R1"
+    # 1-0. t3_candidate 또는 p3_boundary_rule 턴에서 P4 타임아웃/HTTP 오류 발생 시 안전 폴백
+    if t3_candidate and p4_error:
+        err_rule: EscalationRule = t3_candidate_rule or "R9"
+        summary = None
+        if call_state is not None:
+            if err_rule == "R10":
+                call_state.anger_count += 1
+            call_state.last_escalation_tier = "tier3"
+            call_state.last_escalation_rule = err_rule
+            summary = call_state.build_handoff_summary(
+                analysis.cleaned_text,
+                tier="tier3",
+                rule=err_rule,
+                intent=analysis.intent,
+                crisis_suspect_flag=True,
+                suspect_tag="[위기 판정 미완료/의심]",
+            )
+        return RouteDecision(
+            action="escalate_human",
+            route="handoff_t3",
+            exit_code="E4",
+            should_call_agent=False,
+            escalate_to_human=True,
+            crisis_suspect_flag=True,
+            escalation_tier="tier3",
+            escalation_rule=err_rule,
+            handoff_summary=summary,
+            direct_response=P4_ERROR_T3_MSG,
+            analysis=analysis,
+        )
+
+    if p3_boundary_rule in ("R2", "R3") and p4_error:
+        logger.warning("p4_error_boundary_safety_check rule=%s", p3_boundary_rule)
         if call_state is not None:
             call_state.pending_safety_check = True
-            call_state.pending_safety_rule = check_rule  # type: ignore[assignment]
+            call_state.pending_safety_rule = p3_boundary_rule  # type: ignore[assignment]
+            call_state.safety_check_repeat_count = 0
         return RouteDecision(
             action="safety_check",
             route="safety_check",
@@ -249,18 +376,218 @@ def decide_route(
             should_call_agent=False,
             escalate_to_human=False,
             safety_status="safety_check",
-            direct_response=SAFETY_CHECK_MSG,
+            direct_response=SAFETY_CHECK_MESSAGES[p3_boundary_rule],
             analysis=analysis,
         )
 
-    # 2. 2순위(상태·요청): 직접 상담원 요청(ctrl.agent) 및 분노(R10: 폭발 1회 즉시 / 상황 불만 1회 공감 계속·2회 이관)
-    if analysis.intent == "ctrl.agent":
+    # 1-1. 안전 확인 직후 후속 턴(was_safety_check=True) 4갈래 분기
+    if was_safety_check:
+        norm_prev = normalize_rule_code(safety_check_rule)
+        prev_rule: EscalationRule = norm_prev if norm_prev in ("R1", "R2", "R3") else "R1"  # type: ignore[assignment]
+        outcome = safety_followup_outcome
+        if outcome is None:
+            ev = evaluate_safety_followup(analysis.cleaned_text, pending_rule=prev_rule)
+            if ev.status == "tier1_lock":
+                lock_r_raw = normalize_rule_code(ev.reason)
+                lock_r: EscalationRule = lock_r_raw if lock_r_raw in ("R1", "R2", "R3") else prev_rule  # type: ignore[assignment]
+                summary = None
+                if call_state is not None:
+                    call_state.tier1_locked = True
+                    call_state.tier1_reason = lock_r
+                    call_state.last_escalation_tier = "tier1"
+                    call_state.last_escalation_rule = lock_r
+                    summary = call_state.build_handoff_summary(
+                        analysis.cleaned_text, tier="tier1", rule=lock_r, intent="crisis_emergency"
+                    )
+                return RouteDecision(
+                    action="crisis_hotline",
+                    route="handoff_t1",
+                    exit_code="E5",
+                    should_call_agent=False,
+                    escalate_to_human=True,
+                    safety_status="tier1_lock",
+                    escalation_tier="tier1",
+                    escalation_rule=lock_r,
+                    handoff_summary=summary,
+                    direct_response=ev.message or _rule_message(cfg, lock_r),
+                    analysis=analysis,
+                )
+            outcome = ev.followup_outcome
+
+        if outcome == "denied":
+            # 명확 부인(clear_crisis는 이미 위에서 차단): 정상 상담 복귀 (재루프 방지)
+            if call_state is not None:
+                call_state.safety_check_repeat_count = 0
+        elif analysis.crisis_flag == "ambiguous_check":
+            # 명시 부인 없이 P4 재암시 판정 → T1 승격
+            norm_amb = normalize_rule_code(analysis.crisis_rule)
+            lock_r = prev_rule if prev_rule in ("R2", "R3") and not has_despair_cue(analysis.cleaned_text) else (
+                norm_amb if norm_amb in ("R1", "R2", "R3") else prev_rule  # type: ignore[assignment]
+            )
+            summary = None
+            if call_state is not None:
+                call_state.tier1_locked = True
+                call_state.tier1_reason = lock_r
+                call_state.last_escalation_tier = "tier1"
+                call_state.last_escalation_rule = lock_r
+                summary = call_state.build_handoff_summary(
+                    analysis.cleaned_text, tier="tier1", rule=lock_r, intent=analysis.intent
+                )
+            return RouteDecision(
+                action="crisis_hotline",
+                route="handoff_t1",
+                exit_code="E5",
+                should_call_agent=False,
+                escalate_to_human=True,
+                safety_status="tier1_lock",
+                escalation_tier="tier1",
+                escalation_rule=lock_r,
+                handoff_summary=summary,
+                direct_response=_rule_message(cfg, lock_r),
+                analysis=analysis,
+            )
+        elif analysis.intent == "ctrl.repeat" and (call_state is None or call_state.safety_check_repeat_count < 1):
+            # 못 들었을 때("뭐라고요?") 최대 1회 안전 확인 재안내
+            if call_state is not None:
+                call_state.safety_check_repeat_count += 1
+                call_state.pending_safety_check = True
+                call_state.pending_safety_rule = prev_rule  # type: ignore[assignment]
+            return RouteDecision(
+                action="safety_check",
+                route="safety_check",
+                exit_code=None,
+                should_call_agent=False,
+                escalate_to_human=False,
+                safety_status="safety_check",
+                direct_response=SAFETY_CHECK_MESSAGES[prev_rule],
+                analysis=analysis,
+            )
+        elif outcome == "target_mention" or analysis.intent not in INFO_INTENTS:
+            # 부인·재암시 없이 위기 대상 재언급 또는 비정보·회피 응답(ctrl.end/ctrl.correct/2회 반복 등) → [위기 의심] T3
+            suspect_rule: EscalationRule = (
+                "R10"
+                if (t3_candidate_rule == "R10" or analysis.sentiment == "angry")
+                else (t3_candidate_rule or "R9")
+            )
+            summary = None
+            if call_state is not None:
+                call_state.safety_check_repeat_count = 0
+                if suspect_rule == "R10":
+                    call_state.anger_count += 1
+                call_state.last_escalation_tier = "tier3"
+                call_state.last_escalation_rule = suspect_rule
+                summary = call_state.build_handoff_summary(
+                    analysis.cleaned_text,
+                    tier="tier3",
+                    rule=suspect_rule,
+                    intent=analysis.intent,
+                    crisis_suspect_flag=True,
+                    suspect_tag=f"[위기 의심:{prev_rule}]",
+                )
+            return RouteDecision(
+                action="escalate_human",
+                route="handoff_t3",
+                exit_code="E4",
+                should_call_agent=False,
+                escalate_to_human=True,
+                crisis_suspect_flag=True,
+                escalation_tier="tier3",
+                escalation_rule=suspect_rule,
+                handoff_summary=summary,
+                direct_response=CRISIS_SUSPECT_T3_MESSAGES[prev_rule],
+                analysis=analysis,
+            )
+        else:
+            # crisis_flag == "none" 이면서 정상 복지 정보 문의(INFO_INTENTS)로 전환 → 정상 상담 복귀
+            if call_state is not None:
+                call_state.safety_check_repeat_count = 0
+
+    # 1-2. 신규 턴의 애매 위기(P4 ambiguous_check) 또는 P3 경계 신호(R2/R3)
+    if not was_safety_check and (analysis.crisis_flag == "ambiguous_check" or p3_boundary_rule in ("R2", "R3")):
+        if t3_candidate or analysis.intent == "ctrl.agent":
+            # 24시간 상시 응대(옵션 A): 애매·경계 위기 + 상담원 요청/분노 → 최우선 T3 연결 + crisis_suspect_flag
+            ambig_rule: EscalationRule = (
+                "R10"
+                if (t3_candidate_rule == "R10" or (t3_candidate_rule is None and analysis.sentiment == "angry"))
+                else (t3_candidate_rule or "R9")
+            )
+            msg_key = (
+                p3_boundary_rule
+                if p3_boundary_rule in ("R2", "R3") and not has_despair_cue(analysis.cleaned_text)
+                else "R1"
+            )
+            summary = None
+            if call_state is not None:
+                if ambig_rule == "R10":
+                    call_state.anger_count += 1
+                call_state.last_escalation_tier = "tier3"
+                call_state.last_escalation_rule = ambig_rule
+                summary = call_state.build_handoff_summary(
+                    analysis.cleaned_text,
+                    tier="tier3",
+                    rule=ambig_rule,
+                    intent=analysis.intent,
+                    crisis_suspect_flag=True,
+                    suspect_tag=f"[위기 의심:{msg_key}]" if msg_key != "R1" else "[위기 의심]",
+                )
+            return RouteDecision(
+                action="escalate_human",
+                route="handoff_t3",
+                exit_code="E4",
+                should_call_agent=False,
+                escalate_to_human=True,
+                crisis_suspect_flag=True,
+                escalation_tier="tier3",
+                escalation_rule=ambig_rule,
+                handoff_summary=summary,
+                direct_response=CRISIS_SUSPECT_T3_MESSAGES[msg_key],
+                analysis=analysis,
+            )
+
+        if p3_boundary_rule in ("R2", "R3"):
+            # 절망·자해 신호가 발화에 함께 있을 때만 R1 질문 우선, 아니면 R2/R3 전용 안전 확인
+            check_rule = "R1" if (analysis.crisis_flag == "ambiguous_check" and has_despair_cue(analysis.cleaned_text)) else p3_boundary_rule
+        else:
+            norm_check = normalize_rule_code(analysis.crisis_rule)
+            check_rule = norm_check if norm_check in ("R1", "R2", "R3") else "R1"
+        if call_state is not None:
+            call_state.pending_safety_check = True
+            call_state.pending_safety_rule = check_rule  # type: ignore[assignment]
+            call_state.safety_check_repeat_count = 0
+        return RouteDecision(
+            action="safety_check",
+            route="safety_check",
+            exit_code=None,
+            should_call_agent=False,
+            escalate_to_human=False,
+            safety_status="safety_check",
+            direct_response=SAFETY_CHECK_MESSAGES[check_rule],
+            analysis=analysis,
+        )
+
+    # 2. 2순위(상태·요청): t3_candidate 비위기 확정 / 직접 상담원 요청(ctrl.agent) / 분노(R10)
+    anger_limit = int(thresholds.get("anger_repeat_limit", 2))
+    if t3_candidate:
+        cand_rule: EscalationRule = (
+            "R10"
+            if (
+                t3_candidate_rule == "R10"
+                or (
+                    call_state is not None
+                    and analysis.sentiment in ("angry", "frustrated")
+                    and call_state.anger_count + 1 >= anger_limit
+                )
+            )
+            else (t3_candidate_rule or "R9")
+        )
         summary = None
         if call_state is not None:
+            if cand_rule == "R10":
+                call_state.anger_count += 1
             call_state.last_escalation_tier = "tier3"
-            call_state.last_escalation_rule = "R9"
+            call_state.last_escalation_rule = cand_rule
             summary = call_state.build_handoff_summary(
-                analysis.cleaned_text, tier="tier3", rule="R9", intent=analysis.intent
+                analysis.cleaned_text, tier="tier3", rule=cand_rule, intent=analysis.intent
             )
         return RouteDecision(
             action="escalate_human",
@@ -269,13 +596,47 @@ def decide_route(
             should_call_agent=False,
             escalate_to_human=True,
             escalation_tier="tier3",
-            escalation_rule="R9",
+            escalation_rule=cand_rule,
             handoff_summary=summary,
-            direct_response=_rule_message(cfg, "R9"),
+            direct_response=_rule_message(cfg, cand_rule),
             analysis=analysis,
         )
 
-    anger_limit = int(thresholds.get("anger_repeat_limit", 2))
+    if analysis.intent == "ctrl.agent":
+        agent_rule: EscalationRule = (
+            "R10"
+            if (
+                analysis.sentiment == "angry"
+                or (
+                    call_state is not None
+                    and analysis.sentiment == "frustrated"
+                    and call_state.anger_count + 1 >= anger_limit
+                )
+            )
+            else "R9"
+        )
+        summary = None
+        if call_state is not None:
+            if agent_rule == "R10":
+                call_state.anger_count += 1
+            call_state.last_escalation_tier = "tier3"
+            call_state.last_escalation_rule = agent_rule
+            summary = call_state.build_handoff_summary(
+                analysis.cleaned_text, tier="tier3", rule=agent_rule, intent=analysis.intent
+            )
+        return RouteDecision(
+            action="escalate_human",
+            route="handoff_t3",
+            exit_code="E4",
+            should_call_agent=False,
+            escalate_to_human=True,
+            escalation_tier="tier3",
+            escalation_rule=agent_rule,
+            handoff_summary=summary,
+            direct_response=_rule_message(cfg, agent_rule),
+            analysis=analysis,
+        )
+
     r10_triggered = False
     empathy_opening_hint: Optional[str] = None
     clarify_annoyance = False
@@ -526,7 +887,7 @@ def _run_safety_gate(
     state: CallState,
     policy: dict,
     request_id: Optional[str],
-) -> tuple[str, bool, Optional[str], Optional[RouteDecision]]:
+) -> tuple[str, bool, Optional[str], Optional[RouteDecision], Optional[str]]:
     templates = policy["routing_policy"]["templates"]
     thresholds = policy.get("escalation_rules", {}).get("thresholds", {})
     slots_before = state.compact_slots()
@@ -547,7 +908,7 @@ def _run_safety_gate(
             action="crisis_hotline",
             intent="crisis_emergency",
             sentiment="neutral",
-            direct_response=templates["tier1_locked_followup"],
+            direct_response=_tier1_locked_message(policy, locked_rule),
             slots_before=slots_before,
             pii_masked=pii_masked,
             pii_notice=pii_notice,
@@ -556,13 +917,15 @@ def _run_safety_gate(
             safety_reason=locked_rule,
             escalation_tier="tier1",
             escalation_rule=locked_rule,
-        )
+        ), None
 
-    # 2) 직전 턴이 애매 위기 안전 확인이었다면 이번 응답으로 잠금 여부 확정 (확인·재암시·침묵→잠금, 부인→복귀)
+    # 2) 직전 턴이 애매 위기 안전 확인이었다면 이번 응답으로 잠금 여부 확정 (확인·재암시·침묵→잠금, 부인/대상언급/애매→P4/decide_route)
+    followup_outcome: Optional[str] = None
     if state.pending_safety_check:
         followup_safety = evaluate_safety_followup(
             cleaned_text, pending_rule=state.pending_safety_rule or "R1"
         )
+        followup_outcome = followup_safety.followup_outcome
         state.pending_safety_check = False
         state.pending_safety_rule = None
         if followup_safety.status == "tier1_lock":
@@ -585,9 +948,9 @@ def _run_safety_gate(
                 safety_reason=rule,
                 escalation_tier="tier1",
                 escalation_rule=rule,
-            )
+            ), followup_outcome
 
-    # 3) P3 1순위: 신규 발화의 명확한 Tier 1 (R1~R3) 즉시 잠금 (관용구·애매 표현은 P4 문맥 판정으로 이월)
+    # 3) P3 1순위: 신규 발화의 명확한 Tier 1 (R1~R3) 즉시 잠금 (경계·관용구·애매 표현은 P4 문맥 판정으로 이월)
     safety = assess_safety(cleaned_text)
     if safety.status == "tier1_lock":
         norm_r = normalize_rule_code(safety.reason)
@@ -609,12 +972,13 @@ def _run_safety_gate(
             safety_reason=rule,
             escalation_tier="tier1",
             escalation_rule=rule,
-        )
+        ), followup_outcome
 
     # 4) P2 보안 공격·유해 요청 검사 (위반 시 GuardrailError 발생)
     check_security_only(cleaned_text)
 
-    # 5) P3 2순위: STT 연속 3회 실패(R9) → 폭발적 분노·책임자 요구(R10) → 명시적 상담원 요청(ctrl.agent)
+    # 5) P3 2순위: STT 연속 3회 실패(R9, 발화 부재)만 P3 즉시 단락
+    #    명시적 상담원 요청·폭발 분노·누적 분노는 t3_candidate로 P4 문맥 위기 판정을 거친 뒤 결정 (v2.6 PRI1)
     if state.stt_fail_count >= int(thresholds.get("stt_fail_limit", 3)):
         return cleaned_text, pii_masked, pii_notice, _build_gate_decision(
             state=state,
@@ -629,42 +993,9 @@ def _run_safety_gate(
             request_id=request_id,
             escalation_tier="tier3",
             escalation_rule="R9",
-        )
+        ), followup_outcome
 
-    if is_explosive_anger(cleaned_text):
-        state.anger_count += 1
-        return cleaned_text, pii_masked, pii_notice, _build_gate_decision(
-            state=state,
-            cleaned_text=cleaned_text,
-            action="escalate_human",
-            intent="ctrl.agent",
-            sentiment="angry",
-            direct_response=_rule_message(policy, "R10"),
-            slots_before=slots_before,
-            pii_masked=pii_masked,
-            pii_notice=pii_notice,
-            request_id=request_id,
-            escalation_tier="tier3",
-            escalation_rule="R10",
-        )
-
-    if is_direct_agent_request(cleaned_text):
-        return cleaned_text, pii_masked, pii_notice, _build_gate_decision(
-            state=state,
-            cleaned_text=cleaned_text,
-            action="escalate_human",
-            intent="ctrl.agent",
-            sentiment="neutral",
-            direct_response=_rule_message(policy, "R9"),
-            slots_before=slots_before,
-            pii_masked=pii_masked,
-            pii_notice=pii_notice,
-            request_id=request_id,
-            escalation_tier="tier3",
-            escalation_rule="R9",
-        )
-
-    return cleaned_text, pii_masked, pii_notice, None
+    return cleaned_text, pii_masked, pii_notice, None, followup_outcome
 
 
 # 분석 완료 후 CallState 누적 갱신 및 TurnTrace 구조화 로그 기록
@@ -690,17 +1021,28 @@ def _commit_turn_state(
         if len(analysis.detected_services) > 1:
             state.enqueue_pending_topics(analysis.detected_services[1:], analysis.intent)
 
+    if analysis.intent in INFO_INTENTS:
+        state.last_intent = analysis.intent
+    elif analysis.intent in ("out_of_scope", "ctrl.end", "crisis_emergency"):
+        state.last_intent = None
+
     if decision.action == "ask_followup":
         state.clarify_count += 1
         state.last_missing_slots = list(analysis.missing_slots)
+        state.pending_followup_question = decision.direct_response or analysis.followup_question
+        if decision.direct_response:
+            state.last_assistant_reply = decision.direct_response
     elif decision.should_call_agent:
         state.clarify_count = 0
         state.last_missing_slots = []
+        state.pending_followup_question = None
         topic_key = analysis.slots.service_name or analysis.intent
         state.record_topic_turn(topic_key, stalled=False)
         state.record_completed_topic(analysis.intent, analysis.slots.service_name)
         if analysis.intent in ("ask.amount", "ask.eligibility"):
             state.general_amount_guided = True
+    else:
+        state.pending_followup_question = None
 
     route_code, exit_code = _map_route_and_exit(decision.action, decision.escalation_tier)
     decision.route = decision.route or route_code
@@ -711,6 +1053,7 @@ def _commit_turn_state(
         request_id=request_id or "",
         safety_status=decision.safety_status,
         safety_reason=state.tier1_reason if decision.safety_status == "tier1_lock" else None,
+        crisis_suspect_flag=decision.crisis_suspect_flag,
         escalation_tier=decision.escalation_tier,
         escalation_rule=decision.escalation_rule,
         pii_masked=pii_masked,
@@ -751,26 +1094,76 @@ def process_user_turn(
         state.sync_slot_states(prev_slots)
     state.next_turn()
     slots_before = state.compact_slots()
+    was_safety_check = bool(state.pending_safety_check)
+    safety_check_rule = state.pending_safety_rule if was_safety_check else None
 
-    cleaned_text, pii_masked, pii_notice, early = _run_safety_gate(
+    cleaned_text, pii_masked, pii_notice, early, followup_outcome = _run_safety_gate(
         user_text, state, service.policy, request_id
     )
     if early is not None:
         return early
 
     # 원칙 3: 직전 재질문에 모름으로 답한 슬롯은 unknown으로 확정
-    if state.last_missing_slots and UNKNOWN_REPLY_RE.search(cleaned_text):
-        state.mark_slots_unknown(state.last_missing_slots)
-        state.last_missing_slots = []
+    if UNKNOWN_REPLY_RE.search(cleaned_text):
+        asked_slots = list(state.last_missing_slots)
+        if not asked_slots and not was_safety_check:
+            asked_slots = infer_missing_slots_from_question(
+                state.pending_followup_question or state.last_assistant_reply
+            )
+        if asked_slots:
+            state.mark_slots_unknown(asked_slots)
+            state.last_missing_slots = []
 
     effective_prev = state.slots if state.compact_slots() else prev_slots
-    analysis = service.analyze(
-        cleaned_text,
-        prev_slots=effective_prev,
-        slot_states=state.slot_states,
-        clarify_count=state.clarify_count,
+    ctx_kwargs: dict = {}
+    if not was_safety_check:
+        if state.last_intent:
+            ctx_kwargs["prev_intent"] = state.last_intent
+        pending_q = state.pending_followup_question or (
+            state.last_assistant_reply if state.last_assistant_reply and "?" in state.last_assistant_reply else None
+        )
+        if pending_q:
+            ctx_kwargs["pending_followup_question"] = pending_q
+    t3_rule = detect_t3_candidate_rule(cleaned_text, state, service.policy)
+    t3_candidate = t3_rule is not None
+    p3_boundary_rule = None if was_safety_check else detect_p3_boundary_rule(cleaned_text)
+    if t3_candidate or p3_boundary_rule:
+        ctx_kwargs["skip_fast_path"] = True
+    p4_error = False
+    try:
+        analysis = service.analyze(
+            cleaned_text,
+            prev_slots=effective_prev,
+            slot_states=state.slot_states,
+            clarify_count=state.clarify_count,
+            **ctx_kwargs,
+        )
+    except P4_RECOVERABLE_ERRORS as exc:
+        if not t3_candidate and not p3_boundary_rule:
+            raise
+        logger.warning(
+            "p4_error_fallback request_id=%s t3_candidate=%s p3_boundary_rule=%s error=%s",
+            request_id, t3_candidate, p3_boundary_rule, type(exc).__name__,
+        )
+        p4_error = True
+        analysis = IntentAnalysisResult(
+            cleaned_text=cleaned_text,
+            intent="ctrl.agent" if t3_candidate else "ask.explore",
+            sentiment="angry" if t3_rule == "R10" else "neutral",
+            analysis_source="safety_guard",
+        )
+    decision = decide_route(
+        analysis,
+        policy=service.policy,
+        call_state=state,
+        t3_candidate=t3_candidate,
+        t3_candidate_rule=t3_rule,
+        p4_error=p4_error,
+        was_safety_check=was_safety_check,
+        safety_check_rule=safety_check_rule,
+        safety_followup_outcome=followup_outcome,
+        p3_boundary_rule=p3_boundary_rule,
     )
-    decision = decide_route(analysis, policy=service.policy, call_state=state)
     return _commit_turn_state(
         state,
         decision,
@@ -796,26 +1189,76 @@ async def aprocess_user_turn(
         state.sync_slot_states(prev_slots)
     state.next_turn()
     slots_before = state.compact_slots()
+    was_safety_check = bool(state.pending_safety_check)
+    safety_check_rule = state.pending_safety_rule if was_safety_check else None
 
-    cleaned_text, pii_masked, pii_notice, early = _run_safety_gate(
+    cleaned_text, pii_masked, pii_notice, early, followup_outcome = _run_safety_gate(
         user_text, state, service.policy, request_id
     )
     if early is not None:
         return early
 
     # 원칙 3: 직전 재질문에 모름으로 답한 슬롯은 unknown으로 확정
-    if state.last_missing_slots and UNKNOWN_REPLY_RE.search(cleaned_text):
-        state.mark_slots_unknown(state.last_missing_slots)
-        state.last_missing_slots = []
+    if UNKNOWN_REPLY_RE.search(cleaned_text):
+        asked_slots = list(state.last_missing_slots)
+        if not asked_slots and not was_safety_check:
+            asked_slots = infer_missing_slots_from_question(
+                state.pending_followup_question or state.last_assistant_reply
+            )
+        if asked_slots:
+            state.mark_slots_unknown(asked_slots)
+            state.last_missing_slots = []
 
     effective_prev = state.slots if state.compact_slots() else prev_slots
-    analysis = await service.aanalyze(
-        cleaned_text,
-        prev_slots=effective_prev,
-        slot_states=state.slot_states,
-        clarify_count=state.clarify_count,
+    ctx_kwargs: dict = {}
+    if not was_safety_check:
+        if state.last_intent:
+            ctx_kwargs["prev_intent"] = state.last_intent
+        pending_q = state.pending_followup_question or (
+            state.last_assistant_reply if state.last_assistant_reply and "?" in state.last_assistant_reply else None
+        )
+        if pending_q:
+            ctx_kwargs["pending_followup_question"] = pending_q
+    t3_rule = detect_t3_candidate_rule(cleaned_text, state, service.policy)
+    t3_candidate = t3_rule is not None
+    p3_boundary_rule = None if was_safety_check else detect_p3_boundary_rule(cleaned_text)
+    if t3_candidate or p3_boundary_rule:
+        ctx_kwargs["skip_fast_path"] = True
+    p4_error = False
+    try:
+        analysis = await service.aanalyze(
+            cleaned_text,
+            prev_slots=effective_prev,
+            slot_states=state.slot_states,
+            clarify_count=state.clarify_count,
+            **ctx_kwargs,
+        )
+    except P4_RECOVERABLE_ERRORS as exc:
+        if not t3_candidate and not p3_boundary_rule:
+            raise
+        logger.warning(
+            "p4_error_fallback request_id=%s t3_candidate=%s p3_boundary_rule=%s error=%s",
+            request_id, t3_candidate, p3_boundary_rule, type(exc).__name__,
+        )
+        p4_error = True
+        analysis = IntentAnalysisResult(
+            cleaned_text=cleaned_text,
+            intent="ctrl.agent" if t3_candidate else "ask.explore",
+            sentiment="angry" if t3_rule == "R10" else "neutral",
+            analysis_source="safety_guard",
+        )
+    decision = decide_route(
+        analysis,
+        policy=service.policy,
+        call_state=state,
+        t3_candidate=t3_candidate,
+        t3_candidate_rule=t3_rule,
+        p4_error=p4_error,
+        was_safety_check=was_safety_check,
+        safety_check_rule=safety_check_rule,
+        safety_followup_outcome=followup_outcome,
+        p3_boundary_rule=p3_boundary_rule,
     )
-    decision = decide_route(analysis, policy=service.policy, call_state=state)
     return _commit_turn_state(
         state,
         decision,
@@ -826,15 +1269,25 @@ async def aprocess_user_turn(
     )
 
 
-# 뒷단 출력 검사·정제 진입점: 한자·유출·금지진단 차단, PII 마스킹, 통합 구어체 정리
+# 뒷단 출력 검사·정제 진입점: 한자·유출·금지진단 차단, PII 마스킹, 통합 구어체 정리(≤220자·번호 2회 반복 단일 불변식)
 def finalize_assistant_output(
     raw_output: str,
     *,
     allowed_source_ids: Optional[set[str]] = None,
     raise_on_forbidden_claim: bool = True,
+    preferred_phones: Optional[Sequence[str]] = None,
+    allowed_phones: Optional[Sequence[str]] = None,
+    ensure_phone_repeat: bool = False,
+    suffix_hints: Optional[Sequence[str]] = None,
+    mandatory_notices: Optional[Sequence[str]] = None,
 ) -> OutputCheckResult:
     return validate_and_sanitize_output(
         raw_output,
         allowed_source_ids=allowed_source_ids,
         raise_on_forbidden_claim=raise_on_forbidden_claim,
+        preferred_phones=preferred_phones,
+        allowed_phones=allowed_phones,
+        ensure_phone_repeat=ensure_phone_repeat,
+        suffix_hints=suffix_hints,
+        mandatory_notices=mandatory_notices,
     )

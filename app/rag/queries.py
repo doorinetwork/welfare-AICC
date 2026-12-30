@@ -2,6 +2,7 @@ import re
 from collections.abc import Sequence
 
 from app.guardrails import normalize_and_mask
+from app.rag.keywords import BROAD, content_words
 from app.schemas.intent import (
     MEDICAL_SEARCH_TERMS, PROGRAM_ALIASES, TOPIC_SWITCH_RE, IntentAnalysisResult, WelfareSlots,
     extract_all_services_rule, extract_search_topic_keywords,
@@ -21,6 +22,15 @@ APPLICATION_LOCATION = re.compile(r"(?:어디(?:서|에)?|신청처|접수처|�
 MONTHLY_SUPPORT = re.compile(r"달마다|매달|매월|한\s*달에")
 PAYMENT = re.compile(r"돈|받|지급|지원금|급여")
 PUBLIC_PAYMENT = re.compile(r"(?:나라|정부|국가)에서.{0,18}(?:돈|지원금|급여)")
+# 상위 제도명(예: 노인장기요양보험)만 남을 때 하위 급여·세부 단서를 P7 검색 질의에 보존
+SUB_TOPIC_CLUES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"시설\s*급여|요양원"), "시설급여"),
+    (re.compile(r"재가\s*급여|방문\s*요양|주야간\s*보호"), "재가급여"),
+    (re.compile(r"복지\s*용구"), "복지용구"),
+    (re.compile(r"본인\s*부담(?:금)?\s*(?:감경|경감|깎|줄|낮|면제)"), "본인부담금 감경"),
+    (re.compile(r"진단\s*검사|감별\s*검사"), "치매검사비"),
+    (re.compile(r"약값|약제비"), "치료관리비 약제비"),
+)
 EXPANSION_PURPOSES = {
     "ask.apply": ("접수처 구비서류", "온라인 신청"),
     "ask.contact": ("담당 기관 대표번호", "상담 문의처"),
@@ -51,6 +61,12 @@ def resolve_program(
         return None, "current_topic"
     if not refers_to_context(text):
         return None, "not_required"
+    if not history and not (slots and slots.service_name):
+        m_ref = CONTEXT_REFERENCE.search(text)
+        if m_ref and m_ref.start() > 0:
+            prefix_words = content_words(text[:m_ref.start()])
+            if len(prefix_words) >= 2 and any(w not in BROAD for w in prefix_words):
+                return None, "current_topic"
     if slots and slots.service_name:
         return slots.service_name, "active_topic"
     programs = recent_programs(history)
@@ -73,11 +89,19 @@ def rewrite(analysis: IntentAnalysisResult) -> str:
         purpose = "매월 지급되는 현금성 복지 급여와 연금 지원 대상"
         slots = analysis.slots.model_copy(update={"query_keywords": []})
         return build_standalone_query(analysis.cleaned_text, analysis.intent, slots, purpose=purpose) or purpose
-    return (
+    base = (
         build_standalone_query(analysis.cleaned_text, analysis.intent, analysis.slots, purpose=purpose)
         or analysis.standalone_query
         or analysis.cleaned_text
     )
+    if analysis.slots.service_name and analysis.cleaned_text:
+        extras = [
+            clue for pat, clue in SUB_TOPIC_CLUES
+            if pat.search(analysis.cleaned_text) and clue not in base
+        ]
+        if extras:
+            return f"{' '.join(extras)} {base}".strip()
+    return base
 
 
 def expand(analysis: IntentAnalysisResult, query: str) -> tuple[str, ...]:

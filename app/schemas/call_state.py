@@ -79,6 +79,9 @@ SLOT_KEY_ALIASES = {
     "dementia_dx": "dementia_dx",
     "target.dementia_dx": "dementia_dx",
     "치매진단": "dementia_dx",
+    "disability_reg": "disability_reg",
+    "target.disability_reg": "disability_reg",
+    "장애등록": "disability_reg",
     "caller_role": "caller_role",
     "interest_theme": "interest_theme",
     "관심주제": "interest_theme",
@@ -107,6 +110,7 @@ class TurnTrace(BaseModel):
     request_id: str = ""
     safety_status: SafetyStatus = "safe"
     safety_reason: Optional[str] = None
+    crisis_suspect_flag: bool = False
     escalation_tier: Optional[EscalationTier] = None
     escalation_rule: Optional[EscalationRule] = None
     pii_masked: bool = False
@@ -145,6 +149,7 @@ class CallState(BaseModel):
     tier1_reason: Optional[str] = None
     pending_safety_check: bool = False
     pending_safety_rule: Optional[CrisisRule] = None
+    safety_check_repeat_count: int = 0
     crisis_flag: Optional[CrisisFlag] = None
     general_amount_guided: bool = False
     pii_notice_sent: bool = False
@@ -160,6 +165,8 @@ class CallState(BaseModel):
     last_escalation_rule: Optional[EscalationRule] = None
     clarify_count: int = 0
     last_missing_slots: list[str] = Field(default_factory=list)
+    last_intent: Optional[str] = None
+    pending_followup_question: Optional[str] = None
     service_choices: ServiceChoices | None = None
     slots: WelfareSlots = Field(default_factory=WelfareSlots)
     slot_states: dict[str, SlotStatus] = Field(default_factory=dict)
@@ -216,6 +223,8 @@ class CallState(BaseModel):
             self.slot_states["ltc_grade"] = source
         if d.get("dementia_dx"):
             self.slot_states["dementia_dx"] = source
+        if d.get("disability_reg"):
+            self.slot_states["disability_reg"] = source
         if d.get("caller_role"):
             self.slot_states["caller_role"] = source
         if d.get("interest_theme"):
@@ -240,6 +249,7 @@ class CallState(BaseModel):
             self.slot_states.pop(key, None)
         self.clarify_count = 0
         self.last_missing_slots = []
+        self.pending_followup_question = None
         self.topic_misunderstand_count = 0
         self.same_topic_turns = 0
         self.general_amount_guided = False
@@ -331,6 +341,8 @@ class CallState(BaseModel):
         tier: str,
         rule: str,
         intent: Optional[str] = None,
+        crisis_suspect_flag: bool = False,
+        suspect_tag: Optional[str] = None,
     ) -> str:
         d = self.slots.model_dump()
         profile_parts = []
@@ -347,6 +359,8 @@ class CallState(BaseModel):
             profile_parts.append(f"수급={d['benefit_status']}")
         if d.get("housing_tenure"):
             profile_parts.append(f"주거={d['housing_tenure']}")
+        if d.get("disability_reg"):
+            profile_parts.append(f"장애등록={d['disability_reg']}")
         profile_text = ", ".join(profile_parts) if profile_parts else "미확인"
 
         raw_caller = d.get("caller_role") or "본인"
@@ -357,8 +371,9 @@ class CallState(BaseModel):
         told = ", ".join(self.already_told) if self.already_told else "없음"
         snippet = trigger_utterance.strip()[:80]
 
+        flag_suffix = f" · {suspect_tag or '[위기 의심]'}" if crisis_suspect_flag else ""
         lines = [
-            f"1. [통화 {self.call_id[:8]}] 등급={tier}({rule}) · 턴={self.turn_id} · 통화자={caller} · 대상자={profile_text}",
+            f"1. [통화 {self.call_id[:8]}] 등급={tier}({rule}){flag_suffix} · 턴={self.turn_id} · 통화자={caller} · 대상자={profile_text}",
             f"2. 문의 및 유발 발화: {intent or '-'}/{topic} · 대기열={pending} · 발화=\"{snippet}\"",
             f"3. 이미 안내한 내용: {told}",
             f"4. 감정·상태·특이사항: 분노={self.anger_count} · 이해실패={self.misunderstand_count} · STT실패={self.stt_fail_count} · Tier1잠금={self.tier1_locked}",
@@ -390,6 +405,8 @@ class CallState(BaseModel):
             parts.append(f"장기요양={d['ltc_grade']}")
         if d.get("dementia_dx"):
             parts.append(f"치매진단={d['dementia_dx']}")
+        if d.get("disability_reg"):
+            parts.append(f"장애등록={d['disability_reg']}")
         if d.get("service_name"):
             parts.append(f"현재제도={d['service_name']}")
         if self.already_told:

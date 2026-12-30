@@ -32,6 +32,13 @@ def make_router_node(intent_service: IntentService, *, rag_service: Any = None, 
             analysis,
             policy=intent_service.policy,
             call_state=ctx.call_state,
+            t3_candidate=bool(state.get("t3_candidate")),
+            t3_candidate_rule=state.get("t3_candidate_rule"),  # type: ignore[arg-type]
+            p4_error=bool(state.get("p4_error")),
+            was_safety_check=bool(state.get("was_safety_check")),
+            safety_check_rule=state.get("safety_check_rule"),  # type: ignore[arg-type]
+            safety_followup_outcome=state.get("safety_followup_outcome"),
+            p3_boundary_rule=state.get("p3_boundary_rule"),  # type: ignore[arg-type]
         )
         resolution = state.get("context_resolution")
         if resolution in ("ambiguous", "unresolved") and decision.action.startswith("proceed_rag_"):

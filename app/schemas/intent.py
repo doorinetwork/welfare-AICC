@@ -60,6 +60,7 @@ VALID_BENEFIT_STATUSES = tuple(POLICY["slot_catalog"]["benefit_status"])
 VALID_HOUSING_TENURES = tuple(POLICY["slot_catalog"]["housing_tenure"])
 VALID_LTC_GRADES = tuple(POLICY["slot_catalog"]["ltc_grade"])
 VALID_DEMENTIA_DX = tuple(POLICY["slot_catalog"]["dementia_dx"])
+VALID_DISABILITY_REGS = tuple(POLICY["slot_catalog"].get("disability_reg", ("있음", "없음")))
 VALID_UTILITY_TYPES = tuple(POLICY["slot_catalog"]["utility_type"])
 VALID_CALLER_ROLES = tuple(POLICY["slot_catalog"]["caller_role"])
 
@@ -121,6 +122,7 @@ PROFILE_SCALAR_KEYS = (
     "housing_tenure",
     "ltc_grade",
     "dementia_dx",
+    "disability_reg",
     "caller_role",
 )
 PROFILE_LIST_KEYS = ("household_type",)
@@ -143,6 +145,7 @@ class WelfareSlots(BaseModel):
     housing_tenure: Optional[str] = Field(default=None, description="주거 점유 형태 (자가, 전세, 월세, 공공임대)")
     ltc_grade: Optional[str] = Field(default=None, description="장기요양 등급 상태 (등급 있음, 없음, 신청 중)")
     dementia_dx: Optional[str] = Field(default=None, description="치매 진단 상태 (진단 받음, 검사 전)")
+    disability_reg: Optional[str] = Field(default=None, description="장애 등록 여부 (있음, 없음)")
     caller_role: Optional[str] = Field(default=None, description="문의자 역할 (본인, 가족·대리인, 조력자)")
 
     # 용건 전용 슬롯 (새 복지 주제로 전환 시 초기화)
@@ -221,6 +224,8 @@ class UnifiedLLMOutput(BaseModel):
             self.slots.ltc_grade = _normalize_ltc_grade(self.slots.ltc_grade)
         if self.slots.dementia_dx and self.slots.dementia_dx not in VALID_DEMENTIA_DX:
             self.slots.dementia_dx = _normalize_dementia_dx(self.slots.dementia_dx)
+        if self.slots.disability_reg and self.slots.disability_reg not in VALID_DISABILITY_REGS:
+            self.slots.disability_reg = _normalize_disability_reg(self.slots.disability_reg)
         if self.slots.utility_type and self.slots.utility_type not in VALID_UTILITY_TYPES:
             self.slots.utility_type = _normalize_utility_type(self.slots.utility_type)
         if self.slots.caller_role and self.slots.caller_role not in VALID_CALLER_ROLES:
@@ -274,6 +279,7 @@ class RouteDecision(BaseModel):
     should_call_agent: bool
     escalate_to_human: bool = False
     safety_status: Literal["safe", "safety_check", "tier1_lock"] = "safe"
+    crisis_suspect_flag: bool = False
     escalation_tier: Optional[Literal["tier1", "tier2", "tier3"]] = None
     escalation_rule: Optional[EscalationRuleType] = None
     pii_notice: Optional[str] = None
@@ -396,23 +402,55 @@ def _fuzzy_match_service_token(token: str, *, threshold: float = 0.85) -> Option
     return best_std
 
 
+# 배경 진술(현재 수급 중 / 필요 품목 언급)에 등장한 제도명은 주 문의 대상보다 후순위로 배치
+_ITEM_NEED_TAIL_RE = re.compile(r"^(?:가|이|을|를|도)?필요")
+
+
+def _extract_service_candidates(text: str) -> list[tuple[int, int, int, str]]:
+    service_focus = search_topic_text(text)
+    compact = service_focus.replace(" ", "")
+    bg_spans: list[tuple[int, int]] = []
+    for pat, _ in EXPLICIT_BENEFIT_PATTERNS:
+        for m in pat.finditer(service_focus):
+            start_c = len(service_focus[:m.start()].replace(" ", ""))
+            end_c = len(service_focus[:m.end()].replace(" ", ""))
+            bg_spans.append((start_c, end_c))
+
+    def _is_background(pos: int, end_pos: int) -> int:
+        if any(s <= pos and end_pos <= e for s, e in bg_spans):
+            return 1
+        if _ITEM_NEED_TAIL_RE.match(compact[end_pos:]):
+            return 1
+        return 0
+
+    candidates: list[tuple[int, int, int, str]] = []
+    for alias, std_name in PROGRAM_ALIASES.items():
+        start = 0
+        while True:
+            pos = compact.find(alias, start)
+            if pos == -1:
+                break
+            candidates.append((_is_background(pos, pos + len(alias)), pos, -len(alias), std_name))
+            start = pos + 1
+    for svc in KNOWN_SERVICES:
+        token = svc.replace(" ", "")
+        start = 0
+        while True:
+            pos = compact.find(token, start)
+            if pos == -1:
+                break
+            candidates.append((_is_background(pos, pos + len(token)), pos, -len(token), svc))
+            start = pos + 1
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    return candidates
+
+
 # 한 발화에 언급된 복지제도들을 등장 순서대로 모두 추출 (M5 다중 용건 대기열용)
 def extract_all_services_rule(text: str) -> list[str]:
     service_focus = search_topic_text(text)
-    compact = service_focus.replace(" ", "")
-    candidates: list[tuple[int, int, str]] = []
-    for alias, std_name in PROGRAM_ALIASES.items():
-        pos = compact.find(alias)
-        if pos != -1:
-            candidates.append((pos, -len(alias), std_name))
-    for svc in KNOWN_SERVICES:
-        token = svc.replace(" ", "")
-        pos = compact.find(token)
-        if pos != -1:
-            candidates.append((pos, -len(token), svc))
-    candidates.sort(key=lambda item: (item[0], item[1]))
+    candidates = _extract_service_candidates(text)
     found: list[str] = []
-    for _, _, name in candidates:
+    for _, _, _, name in candidates:
         if name not in found:
             found.append(name)
     if found:
@@ -706,7 +744,7 @@ def _normalize_household(raw: str) -> Optional[str]:
         ("독거", "1인가구"), ("혼자", "1인가구"), ("1인", "1인가구"),
         ("보훈", "보훈대상자"), ("유공자", "보훈대상자"),
         ("기초수급", "저소득"), ("차상위", "저소득"), ("저소득", "저소득"),
-        ("장애", "장애인"), ("다자녀", "다자녀"),
+        ("다자녀", "다자녀"),
     ]:
         if kw in r:
             return val
@@ -787,6 +825,17 @@ def _normalize_dementia_dx(raw: str) -> Optional[str]:
     return None
 
 
+def _normalize_disability_reg(raw: str) -> Optional[str]:
+    r = raw.replace(" ", "").strip()
+    if raw.strip() in VALID_DISABILITY_REGS:
+        return raw.strip()
+    if any(k in r for k in ("미등록", "등록안", "없음", "없다", "없어")):
+        return "없음"
+    if any(k in r for k in ("등록", "있음", "중증", "경증", "장애인")):
+        return "있음"
+    return None
+
+
 def _normalize_utility_type(raw: str) -> Optional[str]:
     r = raw.replace(" ", "").strip()
     if r in VALID_UTILITY_TYPES:
@@ -804,6 +853,57 @@ def _normalize_utility_type(raw: str) -> Optional[str]:
 
 TOPIC_SWITCH_RE = re.compile(r"다른\s*(?:얘기|이야기|질문|주제)|별개로|그건\s*됐고")
 MEDICAL_SEARCH_TERMS = ("수술", "의료비")
+NO_ALONE_RE = re.compile(r"혼자\s*(?:안\s*살|아니|가\s*아니)")
+LTC_NO_GRADE_RE = re.compile(r"(?:장기요양\s*)?등급[은이가도을]?\s*(?:아직\s*)?(?:없|안\s*받|못\s*받)")
+LTC_SPECULATIVE_RE = re.compile(r"[1-5]등급[은이가도]?\s*(?:나오겠|나올까|될까|맞|인가)")
+DISABILITY_NONE_RE = re.compile(
+    r"장애(?:인)?\s*(?:등록|등급)[은이가도을]?\s*(?:아직\s*)?(?:없|안\s*했|안\s*돼|못\s*받)|미등록\s*장애"
+)
+DISABILITY_REG_RE = re.compile(
+    r"(?:등록\s*장애인|장애(?:인)?\s*등록[이가은을]?\s*(?:돼|되어|됐|했|있)"
+    r"|(?:중증|경증)\s*장애(?:가\s*있|\s*등록)|장애\s*등급[이가은]?\s*있)"
+)
+EXPLICIT_BENEFIT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"생계\s*급여(?:를|는|도)?\s*(?:받고|받는\s*중|타고|수급\s*(?:중|자|하고))"), "생계"),
+    (re.compile(r"주거\s*급여(?:를|는|도)?\s*(?:받고|받는\s*중|타고|수급\s*(?:중|자|하고))"), "주거"),
+    (re.compile(r"의료\s*급여(?:는|가|도)?\s*아니.{0,12}(?:일반\s*)?건강\s*보험"), "없음"),
+)
+SELF_REPAIR_BETWEEN_RE = re.compile(r"아니|말고")
+HOUSING_GENERIC_COMPARE_RE = re.compile(
+    r"(?:월세나\s*전세|전세나\s*월세|(?:월세|전세|자가|집)\s*(?:사는|있는)\s*사람"
+    r"|(?:들어가면|입주하면|당첨되면).{0,15}(?:월세|전세|임대료))"
+)
+HOUSING_PROGRAM_SUFFIX_RE = re.compile(r"^\s*(?:주택|지원|특별지원|보증금|대출|자금|급여|바우처)")
+
+_HOUSING_KEYWORD_RES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (
+        re.compile(
+            r"(?<![가-힣])"
+            + (
+                r"내\s*집" if kw == "내집"
+                else r"본인\s*집" if kw == "본인집"
+                else r"세\s*살아" if kw == "세살아"
+                else r"세\s*사는데" if kw == "세사는데"
+                else r"임대\s*아파트" if kw == "임대아파트"
+                else re.escape(kw)
+            )
+        ),
+        val,
+    )
+    for kw, val in HOUSING_KEYWORDS
+)
+
+
+def _extract_housing_tenure(text: str) -> Optional[str]:
+    if HOUSING_GENERIC_COMPARE_RE.search(text):
+        return None
+    for pat, val in _HOUSING_KEYWORD_RES:
+        for m in pat.finditer(text):
+            tail = text[m.end():]
+            if HOUSING_PROGRAM_SUFFIX_RE.match(tail):
+                continue
+            return val
+    return None
 
 
 def search_topic_text(text: str) -> str:
@@ -826,6 +926,8 @@ def starts_new_search_topic(text: str, previous: WelfareSlots | None, current: W
         return True
     if current.service_name and previous.service_name and current.service_name != previous.service_name:
         return True
+    if previous.utility_type and current.service_name and current.service_name != "요금감면" and not current.utility_type:
+        return True
     if not set(MEDICAL_SEARCH_TERMS).intersection(current.query_keywords):
         return False
     if previous.service_name or previous.query_keywords or previous.interest_theme:
@@ -846,6 +948,7 @@ def extract_slots_rule(text: str) -> WelfareSlots:
         "housing_tenure": None,
         "ltc_grade": None,
         "dementia_dx": None,
+        "disability_reg": None,
         "caller_role": None,
         "service_name": None,
         "interest_theme": [],
@@ -879,6 +982,7 @@ def extract_slots_rule(text: str) -> WelfareSlots:
                 data["region_sido"] = normalize_sido(m_sido.group(1))
 
     if not data["region_sigungu"]:
+        sgg_matches: list[tuple[int, int, str, Optional[str]]] = []
         for m_sgg in SIGUNGU_RE.finditer(focus_text):
             cand = m_sgg.group(1)
             if cand in SIGUNGU_STOPWORDS or cand.endswith("가구") or cand.endswith(
@@ -889,13 +993,22 @@ def extract_slots_rule(text: str) -> WelfareSlots:
                 cand = f"{cand}시"
             if cand in SUB_DISTRICTS:
                 parent_sido, parent_si = SUB_DISTRICTS[cand]
-                if not data["region_sido"]:
-                    data["region_sido"] = parent_sido
-                data["region_sigungu"] = parent_si
-                break
-            if is_valid_sigungu(cand):
-                data["region_sigungu"] = cand
-                break
+                sgg_matches.append((m_sgg.start(), m_sgg.end(), parent_si, parent_sido))
+            elif is_valid_sigungu(cand):
+                sgg_matches.append((m_sgg.start(), m_sgg.end(), cand, None))
+        if sgg_matches:
+            chosen = sgg_matches[0]
+            for nxt_m in sgg_matches[1:]:
+                gap = focus_text[chosen[1]:nxt_m[0]]
+                if len(gap) <= 25 and SELF_REPAIR_BETWEEN_RE.search(gap):
+                    chosen = nxt_m
+            data["region_sigungu"] = chosen[2]
+            if chosen[3] and not data["region_sido"]:
+                data["region_sido"] = chosen[3]
+            elif not data["region_sido"]:
+                unique_sidos = SIGUNGU_TO_SIDOS.get(chosen[2], [])
+                if len(unique_sidos) == 1:
+                    data["region_sido"] = unique_sidos[0]
 
     if age_range := birth_year_age(focus_text):
         lower, upper = age_range.before_birthday, age_range.after_birthday
@@ -914,40 +1027,48 @@ def extract_slots_rule(text: str) -> WelfareSlots:
                 data["life_cycle"] = val
                 break
 
-    # 부정 표현('혼자 안 살')은 1인가구로 오탐하지 않음
-    no_alone = bool(re.search(r"혼자\s*안\s*살", focus_text))
+    # 부정 표현('혼자 안 살', '혼자 아니')은 1인가구로 오탐하지 않음
+    no_alone = bool(NO_ALONE_RE.search(focus_text))
     for kw, val in HOUSEHOLD_KEYWORDS:
         if val == "1인가구" and no_alone:
             continue
         if kw in focus_text and val not in data["household_type"]:
             data["household_type"].append(val)
 
-    # 현재 수급 자격 (@BENEFIT)
+    # 현재 수급 자격 (@BENEFIT — 명시적 수급 진술 및 명시적 의료급여 부정 건강보험 한정)
     compact_focus = focus_text.replace(" ", "")
     for kw, val in BENEFIT_KEYWORDS:
         _, match, tail = compact_focus.partition(kw)
         if match and not UNCONFIRMED_BENEFIT_RE.match(tail):
             data["benefit_status"] = val
             break
+    if data["benefit_status"] is None:
+        for pat, val in EXPLICIT_BENEFIT_PATTERNS:
+            if pat.search(focus_text):
+                data["benefit_status"] = val
+                break
 
-    # 주거 점유 형태 (@HOUSING)
-    for kw, val in HOUSING_KEYWORDS:
-        if kw in compact_focus:
-            data["housing_tenure"] = val
-            break
+    # 주거 점유 형태 (@HOUSING — 단어 경계·제도명/일반비교 제외)
+    data["housing_tenure"] = _extract_housing_tenure(focus_text)
 
     # 장기요양 등급·치매 진단 상태 (@GRADE)
     if any(k in compact_focus for k in ("등급신청중", "장기요양신청중")):
         data["ltc_grade"] = "신청 중"
-    elif any(k in compact_focus for k in ("등급받았", "등급있", "장기요양1등급", "장기요양2등급", "장기요양3등급", "장기요양4등급", "장기요양5등급")):
+    elif any(k in compact_focus for k in ("등급받았", "등급있", "장기요양1등급", "장기요양2등급", "장기요양3등급", "장기요양4등급", "장기요양5등급")) and not LTC_SPECULATIVE_RE.search(focus_text):
         data["ltc_grade"] = "등급 있음"
-    elif "등급없" in compact_focus:
+    elif LTC_NO_GRADE_RE.search(focus_text):
         data["ltc_grade"] = "없음"
 
     if any(k in compact_focus for k in ("치매진단받", "치매확진")):
         data["dementia_dx"] = "진단 받음"
     elif any(k in compact_focus for k in ("아직검사전", "치매검사전")):
         data["dementia_dx"] = "검사 전"
+
+    # 장애 등록 여부 (단순 장애인 제도 문의는 제외하고 본인 등록·보유 진술만 추출)
+    if DISABILITY_NONE_RE.search(focus_text):
+        data["disability_reg"] = "없음"
+    elif DISABILITY_REG_RE.search(focus_text):
+        data["disability_reg"] = "있음"
 
     # 감면 대상 요금 항목 (@UTILITY)
     for kw, val in UTILITY_KEYWORDS:
@@ -961,10 +1082,17 @@ def extract_slots_rule(text: str) -> WelfareSlots:
             data["caller_role"] = role
             break
 
-    # 제도명 추출: 'A 말고 B' 정정 발화는 B에서, 다중 언급 시 등장 순서 첫 번째 제도를 주 용건으로 선택
-    found_services = extract_all_services_rule(text)
-    if found_services:
-        data["service_name"] = found_services[0]
+    # 제도명 추출: 'A 말고 B' 정정 발화는 B에서, 다중 언급 시 주 문의(배경절 제외) 첫 번째 제도를 선택
+    service_cands = _extract_service_candidates(text)
+    if service_cands:
+        top_bg, _, _, top_svc = service_cands[0]
+        # 현재 수급 배경절("~받고 있는데")에만 등장한 급여명이고 별도 요금 항목이 함께 있으면 service_name 선점 방지
+        if not (top_bg == 1 and data["utility_type"] and top_svc in ("생계급여", "주거급여", "의료급여", "기초생활수급")):
+            data["service_name"] = top_svc
+    else:
+        found_services = extract_all_services_rule(text)
+        if found_services:
+            data["service_name"] = found_services[0]
 
     return WelfareSlots.model_validate(data)
 
