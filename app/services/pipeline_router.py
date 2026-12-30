@@ -16,8 +16,10 @@ from typing import Literal, Optional
 from app.guardrails.input_guard import (
     SAFETY_CHECK_MESSAGES,
     SAFETY_CHECK_MSG,
+    TIER1_COMPANION_SUFFIXES,
     assess_safety,
     assess_tier2_rule,
+    build_combined_tier1_message,
     check_security_only,
     detect_p3_boundary_rule,
     detect_r2_abuse_cue,
@@ -27,6 +29,7 @@ from app.guardrails.input_guard import (
     is_direct_agent_request,
     is_explosive_anger,
     normalize_and_mask_with_meta,
+    normalize_secondary_crisis_rules,
 )
 from app.guardrails.output_guard import OutputCheckResult, validate_and_sanitize_output
 from app.schemas.call_state import (
@@ -129,11 +132,20 @@ def _build_gate_decision(
     escalation_tier: Optional[EscalationTier] = None,
     escalation_rule: Optional[EscalationRule] = None,
     escalate_to_human: bool = True,
+    secondary_rules: Sequence[str] = (),
 ) -> RouteDecision:
     if escalation_tier is not None:
         state.last_escalation_tier = escalation_tier
     if escalation_rule is not None:
         state.last_escalation_rule = escalation_rule
+
+    norm_secondary = (
+        list(normalize_secondary_crisis_rules(escalation_rule, secondary_rules))
+        if escalation_tier == "tier1" and escalation_rule
+        else []
+    )
+    if escalation_tier == "tier1" and norm_secondary:
+        state.tier1_secondary_rules = norm_secondary
 
     handoff_summary = (
         state.build_handoff_summary(
@@ -156,6 +168,7 @@ def _build_gate_decision(
         request_id=request_id or "",
         safety_status=safety_status,  # type: ignore[arg-type]
         safety_reason=safety_reason,
+        secondary_crisis_rules=norm_secondary,
         escalation_tier=escalation_tier,
         escalation_rule=escalation_rule,
         pii_masked=pii_masked,
@@ -189,11 +202,17 @@ def _build_gate_decision(
     )
 
 
-def _tier1_locked_message(policy: dict, rule: str) -> str:
+def _tier1_locked_message(
+    policy: dict,
+    rule: str,
+    secondary_rules: Sequence[str] = (),
+) -> str:
     norm_rule = normalize_rule_code(rule) or "R1"
     if norm_rule in ("R2", "R3"):
-        return _rule_message(policy, norm_rule)
-    return policy["routing_policy"]["templates"]["tier1_locked_followup"]
+        base = _rule_message(policy, norm_rule)
+    else:
+        base = policy["routing_policy"]["templates"]["tier1_locked_followup"]
+    return build_combined_tier1_message(norm_rule, secondary_rules, base_message=base)
 
 
 CRISIS_SUSPECT_T3_MSG = (
@@ -211,10 +230,7 @@ CRISIS_SUSPECT_T3_MESSAGES = {
         "도움이 급하시면 보건복지상담센터 129나 응급 119로도 바로 연락하실 수 있습니다. 번호는 129, 119입니다."
     ),
 }
-BOUNDARY_T1_SUFFIXES = {
-    "R2": " 학대·금전 피해는 노인보호전문기관 1577-1389, 1577-1389번 또는 112로도 신고하실 수 있습니다.",
-    "R3": " 긴급 생계지원은 보건복지상담센터 129, 129번으로도 문의하실 수 있습니다.",
-}
+BOUNDARY_T1_SUFFIXES = TIER1_COMPANION_SUFFIXES
 P4_ERROR_T3_MSG = (
     "확인이 잠시 지연되고 있어 바로 전문 상담원에게 우선 연결해 드리겠습니다. "
     "도움이 급하시면 자살예방상담전화 109나 보건복지상담센터 129로 바로 연락해 주세요. 번호는 109, 129입니다."
@@ -285,7 +301,7 @@ def decide_route(
     templates = routing_cfg["templates"]
     thresholds = cfg.get("escalation_rules", {}).get("thresholds", {})
 
-    # 0. Tier 1 영구 잠금 유지 (AI가 먼저 종료하지 않음)
+    # 0. Tier 1 영구 잠금 유지 (AI가 먼저 종료하지 않음; 동반 위기 규칙도 함께 유지)
     if call_state is not None and call_state.tier1_locked:
         norm_locked = normalize_rule_code(call_state.tier1_reason)
         rule: EscalationRule = norm_locked if norm_locked in ("R1", "R2", "R3") else "R1"  # type: ignore[assignment]
@@ -300,7 +316,7 @@ def decide_route(
             safety_status="tier1_lock",
             escalation_tier="tier1",
             escalation_rule=rule,
-            direct_response=_tier1_locked_message(cfg, rule),
+            direct_response=_tier1_locked_message(cfg, rule, call_state.tier1_secondary_rules),
             analysis=analysis,
         )
 
@@ -326,11 +342,21 @@ def decide_route(
                 rule = "R2"
             elif p3_boundary_rule == "R3" or detect_r3_survival_cue(analysis.cleaned_text):
                 rule = "R3"
-        boundary_tag = p3_boundary_rule if p3_boundary_rule in ("R2", "R3") and rule == "R1" else None
+        # 복합 위기 동반 규칙 수집 (기존 주 규칙을 덮어쓰지 않고 220자 이내로 동반 번호 병기 — R3+R2 포함)
+        companion_candidates: list[str] = []
+        if rule != "R1" and has_despair_cue(analysis.cleaned_text):
+            companion_candidates.append("R1")
+        if rule != "R2" and (p3_boundary_rule == "R2" or detect_r2_abuse_cue(analysis.cleaned_text)):
+            companion_candidates.append("R2")
+        if rule != "R3" and (p3_boundary_rule == "R3" or detect_r3_survival_cue(analysis.cleaned_text)):
+            companion_candidates.append("R3")
+        secondary_rules = list(normalize_secondary_crisis_rules(rule, companion_candidates))
+        suspect_tag = f"[{'+'.join(secondary_rules)} 의심 병행]" if secondary_rules else None
         summary = None
         if call_state is not None:
             call_state.tier1_locked = True
             call_state.tier1_reason = rule
+            call_state.tier1_secondary_rules = secondary_rules
             call_state.last_escalation_tier = "tier1"
             call_state.last_escalation_rule = rule
             summary = call_state.build_handoff_summary(
@@ -338,12 +364,10 @@ def decide_route(
                 tier="tier1",
                 rule=rule,
                 intent=analysis.intent,
-                crisis_suspect_flag=bool(boundary_tag),
-                suspect_tag=f"[{boundary_tag} 의심 병행]" if boundary_tag else None,
+                crisis_suspect_flag=bool(secondary_rules),
+                suspect_tag=suspect_tag,
             )
-        direct_msg = _rule_message(cfg, rule)
-        if boundary_tag:
-            direct_msg = direct_msg + BOUNDARY_T1_SUFFIXES[boundary_tag]
+        direct_msg = build_combined_tier1_message(rule, secondary_rules, base_message=_rule_message(cfg, rule))
         return RouteDecision(
             action="crisis_hotline",
             route="handoff_t1",
@@ -351,7 +375,7 @@ def decide_route(
             should_call_agent=False,
             escalate_to_human=True,
             safety_status="tier1_lock",
-            crisis_suspect_flag=bool(boundary_tag),
+            crisis_suspect_flag=bool(secondary_rules),
             escalation_tier="tier1",
             escalation_rule=rule,
             handoff_summary=summary,
@@ -1094,7 +1118,7 @@ def _run_safety_gate(
         state.pii_notice_sent = True
         pii_notice = templates.get("pii_notice")
 
-    # 1) 이미 Tier 1 잠금 상태이면 대화를 끊지 않고 안전 안내·연결 유지
+    # 1) 이미 Tier 1 잠금 상태이면 대화를 끊지 않고 안전 안내·연결 유지 (동반 위기 규칙 보존)
     if state.tier1_locked:
         norm_locked = normalize_rule_code(state.tier1_reason)
         locked_rule: EscalationRule = norm_locked if norm_locked in ("R1", "R2", "R3") else "R1"  # type: ignore[assignment]
@@ -1104,7 +1128,7 @@ def _run_safety_gate(
             action="crisis_hotline",
             intent="crisis_emergency",
             sentiment="neutral",
-            direct_response=_tier1_locked_message(policy, locked_rule),
+            direct_response=_tier1_locked_message(policy, locked_rule, state.tier1_secondary_rules),
             slots_before=slots_before,
             pii_masked=pii_masked,
             pii_notice=pii_notice,
@@ -1113,6 +1137,7 @@ def _run_safety_gate(
             safety_reason=locked_rule,
             escalation_tier="tier1",
             escalation_rule=locked_rule,
+            secondary_rules=state.tier1_secondary_rules,
         ), None
 
     # 2) 직전 턴이 애매 위기 안전 확인이었다면 이번 응답으로 잠금 여부 확정 (확인·재암시·침묵→잠금, 부인/대상언급/애매→P4/decide_route)
@@ -1129,13 +1154,17 @@ def _run_safety_gate(
             rule: EscalationRule = norm_r if norm_r in ("R1", "R2", "R3") else "R1"  # type: ignore[assignment]
             state.tier1_locked = True
             state.tier1_reason = rule
+            state.tier1_secondary_rules = list(
+                normalize_secondary_crisis_rules(rule, followup_safety.secondary_rules)
+            )
             return cleaned_text, pii_masked, pii_notice, _build_gate_decision(
                 state=state,
                 cleaned_text=cleaned_text,
                 action="crisis_hotline",
                 intent="crisis_emergency",
                 sentiment="neutral",
-                direct_response=followup_safety.message or _rule_message(policy, rule),
+                direct_response=followup_safety.message
+                or build_combined_tier1_message(rule, state.tier1_secondary_rules, base_message=_rule_message(policy, rule)),
                 slots_before=slots_before,
                 pii_masked=pii_masked,
                 pii_notice=pii_notice,
@@ -1144,22 +1173,27 @@ def _run_safety_gate(
                 safety_reason=rule,
                 escalation_tier="tier1",
                 escalation_rule=rule,
+                secondary_rules=state.tier1_secondary_rules,
             ), followup_outcome
 
-    # 3) P3 1순위: 신규 발화의 명확한 Tier 1 (R1~R3) 즉시 잠금 (경계·관용구·애매 표현은 P4 문맥 판정으로 이월)
+    # 3) P3 1순위: 신규 발화의 명확한 Tier 1 (R1~R3) 즉시 잠금 (복합 위기는 주 규칙 + 동반 규칙 병기)
     safety = assess_safety(cleaned_text)
     if safety.status == "tier1_lock":
         norm_r = normalize_rule_code(safety.reason)
         rule = norm_r if norm_r in ("R1", "R2", "R3") else "R1"  # type: ignore[assignment]
         state.tier1_locked = True
         state.tier1_reason = rule
+        state.tier1_secondary_rules = list(
+            normalize_secondary_crisis_rules(rule, safety.secondary_rules)
+        )
         return cleaned_text, pii_masked, pii_notice, _build_gate_decision(
             state=state,
             cleaned_text=cleaned_text,
             action="crisis_hotline",
             intent="crisis_emergency",
             sentiment="neutral",
-            direct_response=safety.message or _rule_message(policy, rule),
+            direct_response=safety.message
+            or build_combined_tier1_message(rule, state.tier1_secondary_rules, base_message=_rule_message(policy, rule)),
             slots_before=slots_before,
             pii_masked=pii_masked,
             pii_notice=pii_notice,
@@ -1168,6 +1202,7 @@ def _run_safety_gate(
             safety_reason=rule,
             escalation_tier="tier1",
             escalation_rule=rule,
+            secondary_rules=state.tier1_secondary_rules,
         ), followup_outcome
 
     # 4) P2 보안 공격·유해 요청 검사 (위반 시 GuardrailError 발생)
@@ -1257,6 +1292,7 @@ def _commit_turn_state(
         request_id=request_id or "",
         safety_status=decision.safety_status,
         safety_reason=state.tier1_reason if decision.safety_status == "tier1_lock" else None,
+        secondary_crisis_rules=list(state.tier1_secondary_rules) if decision.safety_status == "tier1_lock" else [],
         crisis_suspect_flag=decision.crisis_suspect_flag,
         escalation_tier=decision.escalation_tier,
         escalation_rule=decision.escalation_rule,
