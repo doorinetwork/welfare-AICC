@@ -113,16 +113,43 @@ def _query_ollama_model_digest(
     try:
         import httpx
 
-        resp = httpx.post(
-            f"{base_url.rstrip('/')}/api/show",
+        root_url = base_url.rstrip("/")
+        digest: str | None = None
+        details: dict[str, Any] = {}
+
+        # 1) /api/tags에서 모델의 실제 64자 SHA-256 digest 조회
+        tags_resp = httpx.get(f"{root_url}/api/tags", timeout=timeout)
+        if tags_resp.status_code == 200:
+            tags_data = tags_resp.json()
+            for entry in tags_data.get("models") or []:
+                if not isinstance(entry, dict):
+                    continue
+                name = str(entry.get("name") or "")
+                if name == model_name or (":" not in model_name and name.split(":")[0] == model_name):
+                    raw_digest = entry.get("digest")
+                    if isinstance(raw_digest, str) and raw_digest.strip():
+                        digest = raw_digest.strip()
+                    if isinstance(entry.get("details"), dict):
+                        details.update(entry["details"])
+                    break
+
+        # 2) /api/show에서 parameter_size·quantization_level 등 상세 보강 (아키텍처명으로 digest 대체 금지)
+        show_resp = httpx.post(
+            f"{root_url}/api/show",
             json={"name": model_name},
             timeout=timeout,
         )
-        if resp.status_code != 200:
+        if show_resp.status_code == 200:
+            show_data = show_resp.json()
+            if not digest and isinstance(show_data.get("digest"), str) and show_data["digest"].strip():
+                digest = show_data["digest"].strip()
+            if isinstance(show_data.get("details"), dict):
+                for dk, dv in show_data["details"].items():
+                    if dv is not None:
+                        details.setdefault(dk, dv)
+
+        if digest is None and not details:
             return None
-        data = resp.json()
-        digest = data.get("digest") or (data.get("model_info") or {}).get("general.architecture")
-        details = data.get("details") if isinstance(data.get("details"), dict) else {}
         return {
             "model": model_name,
             "digest": digest,
@@ -157,13 +184,16 @@ def build_eval_provenance(
         settings_snapshot = {
             "llm_model": st.llm_model,
             "llm_timeout_seconds": st.llm_timeout_seconds,
-            "llm_num_ctx": st.llm_num_ctx,
+            "p4_timeout_seconds": st.p4_timeout_seconds,
+            "ollama_num_ctx": st.ollama_num_ctx,
+            "ollama_keep_alive": st.ollama_keep_alive,
             "rag_search_mode": st.rag_search_mode,
-            "embedding_model": st.rag_embedding_model,
-            "reranker_model": st.rag_reranker_model,
-            "enable_rag_warmup": st.enable_rag_warmup,
-            "enable_tts_warmup": st.enable_tts_warmup,
-            "enable_stt_warmup": st.enable_stt_warmup,
+            "embedding_model": st.embedding_model,
+            "reranker_model": st.reranker_model,
+            "enable_rag_warmup": st.voice.enable_rag_warmup,
+            "enable_p4_warmup": st.voice.enable_p4_warmup,
+            "enable_tts_warmup": st.voice.enable_tts_warmup,
+            "enable_stt_warmup": st.voice.enable_stt_warmup,
         }
     except Exception:
         pass
