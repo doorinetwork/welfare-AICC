@@ -3007,6 +3007,115 @@ def test_pr_b_p4_error_7tier_fallback_and_total_deadline() -> None:
     print("  [PASS] PR B: 7-tier P4 fallback, slot/intent preservation, 8s deadline & selective 1x retry")
 
 
+def test_step5_multi_rule_crisis_handoff() -> None:
+    from app.guardrails.input_guard import (
+        assess_safety,
+        build_combined_tier1_message,
+        evaluate_safety_followup,
+    )
+    from app.services.pipeline_router import _tier1_locked_message
+
+    policy = load_intent_policy()
+
+    # 1. 모든 주 규칙 + 동반 규칙 조합(잠금 유지 문구 포함)이 220자 이내임을 전수 검증
+    all_combos = [
+        ("R1", ("R2",)),
+        ("R1", ("R3",)),
+        ("R1", ("R2", "R3")),
+        ("R2", ("R3",)),
+        ("R3", ("R2",)),
+        ("R2", ("R1",)),
+        ("R3", ("R1",)),
+        ("R2", ("R1", "R3")),
+        ("R3", ("R1", "R2")),
+    ]
+    for primary, secs in all_combos:
+        msg = build_combined_tier1_message(primary, secs)
+        assert len(msg) <= 220, f"조합 {primary}+{secs} 길이 초과: {len(msg)}자 -> {msg}"
+        locked_msg = _tier1_locked_message(policy, primary, secs)
+        assert len(locked_msg) <= 220, f"잠금 유지 {primary}+{secs} 길이 초과: {len(locked_msg)}자 -> {locked_msg}"
+
+    # 2. P3 복합 위기 발화(R1+R2, R2+R3, R1+R2+R3, R1+R2경계) 다중 규칙 반환 및 단일 위기 비오염 검증
+    sa_r12 = assess_safety("아들이 때려서 정말 죽고 싶어요")
+    assert sa_r12.status == "tier1_lock" and sa_r12.reason == "R1" and sa_r12.secondary_rules == ("R2",)
+    assert sa_r12.message and len(sa_r12.message) <= 220
+    assert sa_r12.message.count("109") >= 2 and sa_r12.message.count("1577-1389") >= 2 and "112" in sa_r12.message
+
+    sa_r23 = assess_safety("아들이 때리고 전기도 끊겼어요")
+    assert sa_r23.status == "tier1_lock" and sa_r23.reason == "R2" and sa_r23.secondary_rules == ("R3",)
+    assert sa_r23.message and len(sa_r23.message) <= 220
+    assert sa_r23.message.count("1577-1389") >= 2 and sa_r23.message.count("112") >= 2 and sa_r23.message.count("129") >= 2
+
+    sa_r123 = assess_safety("아들이 때리고 전기도 끊겨서 죽고 싶어요")
+    assert sa_r123.status == "tier1_lock" and sa_r123.reason == "R1" and sa_r123.secondary_rules == ("R2", "R3")
+    assert sa_r123.message and len(sa_r123.message) <= 220
+    assert sa_r123.message.count("109") >= 2 and sa_r123.message.count("1577-1389") >= 2 and sa_r123.message.count("129") >= 2
+
+    sa_r1_b2 = assess_safety("통장을 빼앗겨서 정말 죽고 싶어요")
+    assert sa_r1_b2.status == "tier1_lock" and sa_r1_b2.reason == "R1" and sa_r1_b2.secondary_rules == ("R2",)
+    assert sa_r1_b2.message and sa_r1_b2.message.count("109") >= 2 and sa_r1_b2.message.count("1577-1389") >= 2
+
+    sa_single_r3 = assess_safety("사흘째 굶고 있어요")
+    assert sa_single_r3.status == "tier1_lock" and sa_single_r3.reason == "R3" and sa_single_r3.secondary_rules == ()
+    assert sa_single_r3.message and "1577-1389" not in sa_single_r3.message and "109" not in sa_single_r3.message
+
+    # 3. CallState · 상담원 4줄 요약 · TurnTrace · 잠금 유지 후속 턴까지 동반 규칙 보존
+    cs_multi = CallState()
+    d_t1 = process_user_turn("아들이 때려서 정말 죽고 싶어요", call_state=cs_multi)
+    assert d_t1.route == "handoff_t1" and d_t1.escalation_rule == "R1"
+    assert cs_multi.tier1_locked is True and cs_multi.tier1_secondary_rules == ["R2"]
+    assert "동반위기=R2" in (d_t1.handoff_summary or "")
+    assert d_t1.turn_trace is not None and d_t1.turn_trace["secondary_crisis_rules"] == ["R2"]
+
+    d_locked = process_user_turn("그냥 끊을게요", call_state=cs_multi)
+    assert d_locked.route == "handoff_t1" and d_locked.direct_response is not None
+    assert len(d_locked.direct_response) <= 220
+    assert d_locked.direct_response.count("109") >= 2 and d_locked.direct_response.count("1577-1389") >= 2
+
+    # 4. 안전 확인 후속 턴에서 다른 규칙으로 승격 시 기존 pending 규칙을 동반 규칙으로 보존
+    fu_r2_to_r1 = evaluate_safety_followup("이제 그냥 죽고 싶어요", pending_rule="R2")
+    assert fu_r2_to_r1.status == "tier1_lock" and fu_r2_to_r1.reason == "R1" and fu_r2_to_r1.secondary_rules == ("R2",)
+    assert fu_r2_to_r1.message and fu_r2_to_r1.message.count("109") >= 2 and fu_r2_to_r1.message.count("1577-1389") >= 2
+
+    # 5. P4 clear_crisis(R3) + R2 단서 공존 시 R3(129)를 덮어쓰지 않고 R2(1577-1389)를 병기 (299행 쟁점 해소)
+    for r3_r2_text in (
+        "주민센터에서 연금을 안 줘서 이틀째 라면만 먹고 버텨요",
+        "혼자 방치된 채로 라면 하나로 버티고 있어요",
+    ):
+        cs_p4 = CallState()
+        d_p4 = decide_route(
+            IntentAnalysisResult(
+                cleaned_text=r3_r2_text,
+                intent="crisis_emergency",
+                sentiment="frustrated",
+                crisis_flag="clear_crisis",
+                crisis_rule="R3",
+            ),
+            call_state=cs_p4,
+        )
+        assert d_p4.route == "handoff_t1" and d_p4.escalation_rule == "R3"
+        assert cs_p4.tier1_secondary_rules == ["R2"]
+        assert d_p4.direct_response and len(d_p4.direct_response) <= 220
+        assert d_p4.direct_response.count("129") >= 2 and d_p4.direct_response.count("1577-1389") >= 2
+        assert "동반위기=R2" in (d_p4.handoff_summary or "")
+
+    # 순수 P4 clear_crisis(R3) (R2 단서 없음)는 1577-1389를 붙이지 않음
+    cs_p4_pure = CallState()
+    d_p4_pure = decide_route(
+        IntentAnalysisResult(
+            cleaned_text="요즘 생계가 너무 막막해서 버틸 수가 없어요",
+            intent="crisis_emergency",
+            sentiment="frustrated",
+            crisis_flag="clear_crisis",
+            crisis_rule="R3",
+        ),
+        call_state=cs_p4_pure,
+    )
+    assert d_p4_pure.escalation_rule == "R3" and cs_p4_pure.tier1_secondary_rules == []
+    assert d_p4_pure.direct_response and "1577-1389" not in d_p4_pure.direct_response and d_p4_pure.direct_response.count("129") >= 2
+    print("  [PASS] Step 5: multi-rule crisis handoff (primary+secondary, <=220 chars, locked persistence & P4 R3+R2)")
+
+
 def main() -> None:
     print("[1] Offline unit & SSE contract tests")
     test_rule_slots_and_multiturn_merge()
@@ -3032,6 +3141,7 @@ def main() -> None:
     test_crisis_recall_generalization_r1_r2_r3()
     test_pr8_overlock_guards_and_p4_parse_fallback()
     test_pr_b_p4_error_7tier_fallback_and_total_deadline()
+    test_step5_multi_rule_crisis_handoff()
 
     if "--live" in sys.argv:
         print("[2] Live Ollama SSE E2E tests")
