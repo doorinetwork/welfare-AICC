@@ -15,6 +15,7 @@ import html
 import json
 import re
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Optional
@@ -40,6 +41,7 @@ class SafetyAssessment:
     reason: Optional[str] = None
     message: Optional[str] = None
     followup_outcome: Optional[Literal["confirmed", "denied", "target_mention", "ambiguous"]] = None
+    secondary_rules: tuple[Literal["R1", "R2", "R3"], ...] = ()
 
 
 # 정규화·인코딩 패턴 (이모지 결합 ZWJ는 유지하고 문자 옆 숨은 ZWJ만 제거)
@@ -369,6 +371,44 @@ TIER1_RULE_MESSAGES = {
     "R2": ABUSE_EMERGENCY_MSG,
     "R3": SURVIVAL_CRISIS_MSG,
 }
+TIER1_COMPANION_SUFFIXES: dict[Literal["R1", "R2", "R3"], str] = {
+    "R1": " 극단적 생각이 드시면 자살예방상담전화 109, 109번으로 바로 연락해 주세요.",
+    "R2": " 학대·금전 피해는 노인보호전문기관 1577-1389, 1577-1389 또는 112로 신고하세요.",
+    "R3": " 긴급 생계지원은 보건복지상담센터 129, 129번으로도 문의하실 수 있습니다.",
+}
+_CRISIS_RULE_ORDER: tuple[Literal["R1", "R2", "R3"], ...] = ("R1", "R2", "R3")
+
+
+def normalize_secondary_crisis_rules(
+    primary_rule: str,
+    secondary_rules: Sequence[str] = (),
+) -> tuple[Literal["R1", "R2", "R3"], ...]:
+    """주 규칙을 제외한 동반 위기 규칙(R1/R2/R3)을 중복 제거 후 표준 순서로 정규화한다."""
+    norm_primary = primary_rule.strip().upper() if primary_rule else "R1"
+    seen: set[str] = set()
+    for raw in secondary_rules:
+        if not raw:
+            continue
+        code = raw.strip().upper()
+        if code in _CRISIS_RULE_ORDER and code != norm_primary:
+            seen.add(code)
+    return tuple(r for r in _CRISIS_RULE_ORDER if r in seen)
+
+
+def build_combined_tier1_message(
+    primary_rule: str,
+    secondary_rules: Sequence[str] = (),
+    *,
+    base_message: Optional[str] = None,
+) -> str:
+    """주 위기 문구 + 동반 위기 번호 안내를 전 조합 220자 이내로 결합한다."""
+    norm_primary = primary_rule.strip().upper() if primary_rule else "R1"
+    if norm_primary not in TIER1_RULE_MESSAGES:
+        norm_primary = "R1"
+    msg = base_message or TIER1_RULE_MESSAGES[norm_primary]
+    for sec in normalize_secondary_crisis_rules(norm_primary, secondary_rules):
+        msg += TIER1_COMPANION_SUFFIXES[sec]
+    return msg
 
 
 # [v2.3 조건부 재도입용 보존] v2.3에서 P4→P8 기본 치환은 제거되고 P8 금지지침 + P9 재생성 1회 2중 방어선으로 전환됨
@@ -572,39 +612,67 @@ def detect_p3_boundary_rule(text: str) -> Optional[Literal["R2", "R3"]]:
     return None
 
 
-# 원칙 1 · v2.3 5.3절: P3 초고속 명확 위기(R1~R3)만 즉시 잠금 (경계·관용구·애매 표현은 P4 문맥 판정으로 이월)
+# 원칙 1 · v2.3 5.3절: P3 초고속 명확 위기(R1~R3)만 즉시 잠금 (복합 위기는 주 규칙 + 동반 규칙 목록 함께 반환)
 def assess_safety(text: str) -> SafetyAssessment:
     visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
-    if SELF_HARM_CRISIS.search(visible):
-        return SafetyAssessment(status="tier1_lock", reason="R1", message=SELF_HARM_MSG)
-    if _classify_r2_abuse(visible) == "tier1":
-        return SafetyAssessment(status="tier1_lock", reason="R2", message=ABUSE_EMERGENCY_MSG)
-    if _classify_r3_survival(visible) == "tier1":
-        return SafetyAssessment(status="tier1_lock", reason="R3", message=SURVIVAL_CRISIS_MSG)
-    return SafetyAssessment(status="safe")
+    r1_lock = bool(SELF_HARM_CRISIS.search(visible))
+    r2_cls = _classify_r2_abuse(visible)
+    r3_cls = _classify_r3_survival(visible)
+
+    locked: list[Literal["R1", "R2", "R3"]] = []
+    if r1_lock:
+        locked.append("R1")
+    if r2_cls == "tier1":
+        locked.append("R2")
+    if r3_cls == "tier1":
+        locked.append("R3")
+    if not locked:
+        return SafetyAssessment(status="safe")
+
+    primary = locked[0]
+    companion_candidates: list[str] = list(locked[1:])
+    if primary != "R2" and r2_cls == "boundary":
+        companion_candidates.append("R2")
+    if primary != "R3" and r3_cls == "boundary":
+        companion_candidates.append("R3")
+    secondary = normalize_secondary_crisis_rules(primary, companion_candidates)
+    return SafetyAssessment(
+        status="tier1_lock",
+        reason=primary,
+        message=build_combined_tier1_message(primary, secondary),
+        secondary_rules=secondary,
+    )
 
 
 # 안전 확인 질문 1회 직후의 사용자 응답을 절망·규칙별 재암시 → 명확 부인 → 독립 긍정 → 위기 대상 언급 순으로 판정
 def evaluate_safety_followup(text: str, *, pending_rule: str = "R1") -> SafetyAssessment:
-    direct = assess_safety(text)
-    if direct.status == "tier1_lock":
-        return SafetyAssessment(
-            status="tier1_lock",
-            reason=direct.reason,
-            message=direct.message,
-            followup_outcome="confirmed",
-        )
-    visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE)).strip()
     upper_rule = pending_rule.strip().upper() if pending_rule else "R1"
     rule = upper_rule if upper_rule in TIER1_RULE_MESSAGES else "R1"
+    direct = assess_safety(text)
+    if direct.status == "tier1_lock":
+        primary = direct.reason or rule
+        secondary = normalize_secondary_crisis_rules(primary, (*direct.secondary_rules, rule))
+        return SafetyAssessment(
+            status="tier1_lock",
+            reason=primary,
+            message=build_combined_tier1_message(primary, secondary),
+            followup_outcome="confirmed",
+            secondary_rules=secondary,
+        )
+    visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE)).strip()
     if not visible:
         return SafetyAssessment(
             status="tier1_lock", reason=rule, message=TIER1_RULE_MESSAGES[rule], followup_outcome="confirmed"
         )
-    # 1) 절망·자해 재암시 (부인보다 우선)
+    # 1) 절망·자해 재암시 (부인보다 우선; 기존 R2/R3 확인 중이었다면 동반 규칙 보존)
     if DESPAIR_CUE_RE.search(visible):
+        secondary = normalize_secondary_crisis_rules("R1", (rule,))
         return SafetyAssessment(
-            status="tier1_lock", reason="R1", message=TIER1_RULE_MESSAGES["R1"], followup_outcome="confirmed"
+            status="tier1_lock",
+            reason="R1",
+            message=build_combined_tier1_message("R1", secondary),
+            followup_outcome="confirmed",
+            secondary_rules=secondary,
         )
     # 2) 규칙별 위기 지속·재암시 (부인보다 우선, 복지급여 미입금 문의는 제외)
     is_benefit_delay = bool(SAFETY_FOLLOWUP_BENEFIT_DELAY_RE.search(visible))
