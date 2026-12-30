@@ -30,6 +30,7 @@ class CounselState(TypedDict, total=False):
     t3_candidate: bool
     t3_candidate_rule: str | None
     p4_error: bool
+    p4_error_type: str | None
 
     # P4 발화 분석 · P5 라우팅 결과
     analysis: IntentAnalysisResult | None
@@ -77,6 +78,7 @@ def initial_state() -> CounselState:
         "t3_candidate": False,
         "t3_candidate_rule": None,
         "p4_error": False,
+        "p4_error_type": None,
         "analysis": None,
         "decision": None,
         "ack_text": None,
