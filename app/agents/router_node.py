@@ -35,6 +35,7 @@ def make_router_node(intent_service: IntentService, *, rag_service: Any = None, 
             t3_candidate=bool(state.get("t3_candidate")),
             t3_candidate_rule=state.get("t3_candidate_rule"),  # type: ignore[arg-type]
             p4_error=bool(state.get("p4_error")),
+            p4_error_type=state.get("p4_error_type"),
             was_safety_check=bool(state.get("was_safety_check")),
             safety_check_rule=state.get("safety_check_rule"),  # type: ignore[arg-type]
             safety_followup_outcome=state.get("safety_followup_outcome"),
@@ -125,6 +126,8 @@ def make_router_node(intent_service: IntentService, *, rag_service: Any = None, 
             request_id=ctx.request_id,
             candidate_services=candidates,
             inferred_service=inferred_service or resolution == 'history',
+            p4_error=bool(state.get("p4_error")),
+            p4_error_type=state.get("p4_error_type"),
         )
         ctx.call_state.service_choices = ServiceChoices(
             turn_id=ctx.call_state.turn_id,
