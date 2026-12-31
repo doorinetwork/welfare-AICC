@@ -106,6 +106,7 @@ class Settings:
     rerank_batch_size: int = 2
     rerank_max_length: int = 512
     langgraph_aes_key: str = field(default='', repr=False)
+    operator_api_key: str = field(default='', repr=False)
 
     @property
     def llm_configured(self) -> bool:
@@ -143,6 +144,7 @@ def load_settings() -> Settings:
         return Settings(
             database_url=os.getenv('DATABASE_URL', ''),
             langgraph_aes_key=os.getenv('LANGGRAPH_AES_KEY', ''),
+            operator_api_key=os.getenv('OPERATOR_API_KEY', '').strip(),
             llm_model=os.getenv('LLM_MODEL', DEFAULT_LLM_MODEL).strip(),
             ollama_base_url=os.getenv('OLLAMA_BASE_URL', DEFAULT_OLLAMA_BASE_URL).strip(),
             ollama_num_ctx=int(os.getenv('OLLAMA_NUM_CTX', str(DEFAULT_OLLAMA_NUM_CTX))),
