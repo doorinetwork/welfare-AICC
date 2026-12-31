@@ -59,7 +59,8 @@ UNKNOWN_REPLY_RE = re.compile(
     r"(?:잘\s*몰라|모르겠|기억\s*(?:이\s*)?안\s*나|확실하지\s*않|글쎄요|알\s*수\s*없)"
 )
 _CLARIFY_QUESTION_SLOT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"기초생활수급|차상위|의료급여|수급\s*자격|받고\s*계신\s*지원"), "benefit_status"),
+    (re.compile(r"기초생활수급|기초수급|차상위|의료급여|수급\s*자격|수급자|받고\s*계신\s*지원"), "benefit_status"),
+    (re.compile(r"(?:어느|어떤)\s*(?:시|구|군|동네|지역)|거주하(?:시)?는\s*(?:지역|시|구)"), "region"),
     (re.compile(r"장기요양\s*등급"), "ltc_grade"),
     (re.compile(r"치매\s*진단|검사\s*전"), "dementia_dx"),
     (re.compile(r"자가|전세|월세|공공임대"), "housing_tenure"),
