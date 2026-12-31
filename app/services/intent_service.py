@@ -45,6 +45,7 @@ from app.schemas.intent import (
     extract_all_services_rule,
     extract_search_topic_keywords,
     extract_slots_rule,
+    is_non_utility_context,
     is_valid_sigungu,
     load_intent_policy,
     merge_slots,
@@ -127,15 +128,27 @@ def build_standalone_query(
         parts.append("장애인")
     if slots.service_name:
         parts.append(slots.service_name)
-    if slots.utility_type:
+    if slots.utility_type and not is_non_utility_context(cleaned_text, slots.utility_type):
         parts.append(f"{slots.utility_type} 요금감면")
     elif not slots.service_name:
         current_topic = search_topic_text(cleaned_text)
         focus = "".join(current_topic.casefold().split())
-        explicit_terms = [
-            keyword for keyword in slots.query_keywords
-            if len(compact := "".join(keyword.casefold().split())) >= 2 and compact in focus
-        ]
+        region_compact = "".join(f"{slots.region_sido or ''}{slots.region_sigungu or ''}".casefold().split())
+        explicit_terms: list[str] = []
+        for keyword in slots.query_keywords:
+            compact_kw = "".join(keyword.casefold().split())
+            if len(compact_kw) < 2:
+                continue
+            if compact_kw in focus:
+                explicit_terms.append(keyword)
+                continue
+            # LLM이 구어체 질문을 명사구로 정규화한 경우 핵심 부분 토큰이 원문에 있으면 보존
+            sub_tokens = [
+                tok for tok in content_words(keyword)
+                if len(tok) >= 2 and tok not in _TOPIC_NOISE_WORDS and (not region_compact or tok not in region_compact)
+            ]
+            if sub_tokens and any(tok in focus for tok in sub_tokens):
+                explicit_terms.append(keyword)
         if explicit_terms:
             parts.extend(dict.fromkeys(explicit_terms))
         elif slots.interest_theme:
@@ -462,7 +475,15 @@ class IntentService:
             return True
         if self._is_utility_discount_query(intent, slots, cleaned_text, slot_states):
             states = slot_states or {}
-            return bool(slots.benefit_status or states.get("benefit_status") in ("explicit", "inferred", "unknown"))
+            has_statutory_qual = (
+                slots.disability_reg == "있음"
+                or any(h in ("다자녀", "보훈대상자", "저소득") for h in slots.household_type)
+            )
+            return bool(
+                slots.benefit_status
+                or has_statutory_qual
+                or states.get("benefit_status") in ("explicit", "inferred", "unknown")
+            )
         if intent in ("ask.eligibility", "ask.amount") and self._has_concrete_search_topic(cleaned_text, slots):
             return True
         if intent == "ask.apply":
@@ -538,7 +559,14 @@ class IntentService:
         elif self._is_utility_discount_query(intent, slots, cleaned_text, slot_states):
             required = [r for r in required if r != "service_name"]
             if "요금감면" in overrides:
-                required.extend(overrides["요금감면"])
+                util_reqs = list(overrides["요금감면"])
+                has_statutory_qual = (
+                    slots.disability_reg == "있음"
+                    or any(h in ("다자녀", "보훈대상자", "저소득") for h in slots.household_type)
+                )
+                if has_statutory_qual:
+                    util_reqs = [r for r in util_reqs if r != "benefit_status"]
+                required.extend(util_reqs)
         elif intent in ("ask.eligibility", "ask.amount") and self._has_concrete_search_topic(cleaned_text, slots):
             required = [r for r in required if r != "service_name"]
         if (
@@ -623,6 +651,8 @@ class IntentService:
             parsed.slots.service_name = None
         # Only retain benefit status from a confirmed slot or an explicit user expression.
         parsed.slots.benefit_status = None
+        if parsed.slots.utility_type and not rule_slots.utility_type and is_non_utility_context(cleaned_text, parsed.slots.utility_type):
+            parsed.slots.utility_type = None
         if HOUSING_GENERIC_COMPARE_RE.search(cleaned_text):
             parsed.slots.housing_tenure = None
 
