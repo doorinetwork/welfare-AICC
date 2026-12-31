@@ -28,12 +28,13 @@ _E2_SPEAKER_NOISE = frozenset({
 })
 _PROFILE_FOLLOWUP_WORDS = frozenset({
     "기초", "수급", "수급자", "기초수급", "기초수급자", "기초생활", "기초생활수급", "기초생활수급자",
-    "생계", "생계급여", "차상위", "차상위계층", "계층", "의료급여", "주거급여", "일반", "가구",
+    "생계", "생계급여", "차상위", "차상위계층", "상위", "계층", "의료급여", "주거급여", "일반", "가구",
     "혼자", "둘이", "부부", "부부가구", "집사람", "배우자", "아내", "남편", "영감", "할멈",
     "아들", "딸", "자녀", "가족", "전세", "월세", "자가", "임대", "서류", "증명서", "소득",
     "재산", "최대", "최소", "얼마", "비율", "금액", "그러면", "그럼", "그런데", "아니", "아니라",
     "아니고", "글쎄", "몰라", "모르", "장애", "장애인", "중증", "경증", "등록", "등급",
     "청년", "중장년", "노년", "살아", "살아요", "사는데",
+    "잘못", "착각", "실수", "말했", "얘기", "아이고", "죄송",
 })
 _KNOWN_REGION_COMPACT = frozenset(
     tok
@@ -152,9 +153,15 @@ def make_rag_node(rag_service: Any, *, debug: bool = False):
                     record("context_resolution", "completed", outcome=state.get("context_resolution"))
                     query = analysis.standalone_query or analysis.cleaned_text
                     expansions: tuple[str, ...] = ()
+                    prev_u_ctx = ""
+                    if not analysis.topic_changed and ctx.history:
+                        for role, content in reversed(ctx.history):
+                            if role == "user" and content.strip():
+                                prev_u_ctx = content.strip()
+                                break
                     try:
                         with search_stage("query_rewrite") as result:
-                            query = rewrite(effective_analysis)
+                            query = rewrite(effective_analysis, context_text=prev_u_ctx)
                             result["changed"] = query != analysis.cleaned_text
                     except (TypeError, ValueError):
                         record("query_rewrite_fallback", "completed", source="standalone_query" if analysis.standalone_query else "cleaned_text")

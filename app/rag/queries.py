@@ -75,7 +75,7 @@ def resolve_program(
     return None, "ambiguous" if programs else "unresolved"
 
 
-def rewrite(analysis: IntentAnalysisResult) -> str:
+def rewrite(analysis: IntentAnalysisResult, *, context_text: str = "") -> str:
     purpose = None
     if analysis.intent == "ask.apply" and APPLICATION_LOCATION.search(analysis.cleaned_text):
         purpose = "신청처"
@@ -85,12 +85,18 @@ def rewrite(analysis: IntentAnalysisResult) -> str:
         and not extract_search_topic_keywords(analysis.cleaned_text)
         and MONTHLY_SUPPORT.search(analysis.cleaned_text)
         and PAYMENT.search(analysis.cleaned_text)
+        and not [
+            w for w in content_words(analysis.cleaned_text)
+            if w not in BROAD and w not in {"매달", "매월", "달마다", "사람", "매월", "수당", "지원금", "돈"}
+        ]
     ):
         purpose = "매월 지급되는 현금성 복지 급여와 연금 지원 대상"
         slots = analysis.slots.model_copy(update={"query_keywords": []})
         return build_standalone_query(analysis.cleaned_text, analysis.intent, slots, purpose=purpose) or purpose
     base = (
-        build_standalone_query(analysis.cleaned_text, analysis.intent, analysis.slots, purpose=purpose)
+        build_standalone_query(
+            analysis.cleaned_text, analysis.intent, analysis.slots, purpose=purpose, context_text=context_text
+        )
         or analysis.standalone_query
         or analysis.cleaned_text
     )
