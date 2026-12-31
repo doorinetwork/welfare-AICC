@@ -2157,9 +2157,20 @@ def test_step5_hardening_phone_tilde_and_3stage_safety() -> None:
         "소요 시간은 110분, 주소는 123번지입니다.",
         "순위 110위, 결과 123등, 총 126종, 제110조입니다.",
         "급식 120인분, 요양병원 120병상, 대상 120여 명입니다.",
+        "난방유 120리터, 물량 120톤, 쌀 120킬로, 면적 120제곱미터, 사용량 120세제곱미터입니다.",
         "DB 오기 번호 043-5309-182는 제외됩니다.",
     ):
         assert extract_official_phones(fp_text) == [], f"unexpected phone in: {fp_text}"
+
+    # 물리 단위 수량이 _replace_ungrounded_phones에 의해 전화번호로 오교정되지 않는지 검증
+    res_phys = finalize_assistant_output(
+        "난방유 120리터와 면적 120제곱미터 기준입니다. 문의는 129, 129번입니다.",
+        preferred_phones=["129"],
+        allowed_phones=["129"],
+        ensure_phone_repeat=True,
+    )
+    assert "120리터" in res_phys.text and "120제곱미터" in res_phys.text, res_phys.text
+    assert extract_official_phones(res_phys.text) == ["129"], res_phys.text
 
     for tp_text, exp_phones in (
         ("여성긴급전화 1366 등으로 문의해 주세요.", ["1366"]),
