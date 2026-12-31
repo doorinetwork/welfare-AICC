@@ -106,6 +106,8 @@ async def _parts(events):
                 part = {'message': {'content': payload['text']}, 'pre_response': name == 'event: ack'}
             elif name == 'event: done' and payload['assistant_message']['status'] == MessageStatus.COMPLETED:
                 part = {'done': True, 'answer': payload['assistant_message']['content']}
+                if payload.get('handoff') is not None:
+                    part['handoff'] = payload['handoff']
             elif name == 'event: started':
                 part = {'message_id': payload['assistant_message']['id']}
             else:

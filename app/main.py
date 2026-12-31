@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from app.api.conversations import router as conversation_router
 from app.api.messages import router as message_router
+from app.api.operator import router as operator_router
 from app.api.sessions import router as session_router
 from app.api.static_chat import router as static_chat_router
 from app.api.call import router as call_router
@@ -146,6 +147,7 @@ def create_app(runtime_factory: Callable[[], Runtime] | None = None, *, serve_st
     app.include_router(session_router)
     app.include_router(conversation_router)
     app.include_router(message_router)
+    app.include_router(operator_router)
     app.include_router(tts_router)
     app.include_router(voice_router)
     app.include_router(static_chat_router)

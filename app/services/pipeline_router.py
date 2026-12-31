@@ -307,6 +307,9 @@ def decide_route(
         rule: EscalationRule = norm_locked if norm_locked in ("R1", "R2", "R3") else "R1"  # type: ignore[assignment]
         call_state.last_escalation_tier = "tier1"
         call_state.last_escalation_rule = rule
+        summary = call_state.build_handoff_summary(
+            analysis.cleaned_text, tier="tier1", rule=rule, intent=analysis.intent
+        )
         return RouteDecision(
             action="crisis_hotline",
             route="handoff_t1",
@@ -316,6 +319,7 @@ def decide_route(
             safety_status="tier1_lock",
             escalation_tier="tier1",
             escalation_rule=rule,
+            handoff_summary=summary,
             direct_response=_tier1_locked_message(cfg, rule, call_state.tier1_secondary_rules),
             analysis=analysis,
         )
@@ -1052,6 +1056,9 @@ def decide_route(
             if stalled_turns >= int(thresholds.get("same_topic_stall_turns", 4)):
                 call_state.last_escalation_tier = "tier3"
                 call_state.last_escalation_rule = "R9"
+                summary = call_state.build_handoff_summary(
+                    analysis.cleaned_text, tier="tier3", rule="R9", intent=analysis.intent
+                )
                 return RouteDecision(
                     action="escalate_human",
                     route="handoff_t3",
@@ -1060,6 +1067,7 @@ def decide_route(
                     escalate_to_human=True,
                     escalation_tier="tier3",
                     escalation_rule="R9",
+                    handoff_summary=summary,
                     direct_response=_rule_message(cfg, "R9"),
                     analysis=analysis,
                 )
