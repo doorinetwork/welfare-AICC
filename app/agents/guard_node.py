@@ -89,9 +89,13 @@ def make_guard_node(intent_service: IntentService):
         if call_state is not None and UNKNOWN_REPLY_RE.search(cleaned_text):
             asked_slots = list(call_state.last_missing_slots)
             if not asked_slots and not was_safety_check:
-                asked_slots = infer_missing_slots_from_question(
-                    call_state.pending_followup_question or call_state.last_assistant_reply
-                )
+                last_q = call_state.pending_followup_question or call_state.last_assistant_reply
+                if not last_q and ctx.history:
+                    for role, content in reversed(ctx.history):
+                        if role == "assistant" and content.strip():
+                            last_q = content.strip()
+                            break
+                asked_slots = infer_missing_slots_from_question(last_q)
             if asked_slots:
                 call_state.mark_slots_unknown(asked_slots)
                 call_state.last_missing_slots = []

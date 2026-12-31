@@ -15,11 +15,64 @@ from app.agents.state import CounselState, TurnContext
 from app.rag.debug import record_payload
 from app.rag.discovery import choice_name
 from app.rag.queries import resolve_program
-from app.schemas.intent import INFO_INTENTS, IntentAnalysisResult, WelfareSlots
+from app.schemas.intent import (
+    INFO_INTENTS,
+    PROFILE_LIST_KEYS,
+    PROFILE_SCALAR_KEYS,
+    IntentAnalysisResult,
+    WelfareSlots,
+    extract_slots_rule,
+)
 from app.services.intent_service import P4_RECOVERABLE_ERRORS, IntentService, build_standalone_query
-from app.services.pipeline_router import build_p4_error_fallback_analysis
+from app.services.pipeline_router import UNKNOWN_REPLY_RE, build_p4_error_fallback_analysis
 
 logger = logging.getLogger("uvicorn.error")
+
+
+def _seed_profile_slots_from_history(
+    history: tuple[tuple[str, str], ...] | list[tuple[str, str]] | None,
+    base_slots: WelfareSlots | None,
+    slot_states: dict[str, str] | None = None,
+) -> tuple[WelfareSlots | None, dict[str, Any]]:
+    """이전 사용자 발화 이력에서 누락된 결정적 프로필 슬롯(지역·나이·수급·가구 등)을 보완한다.
+
+    이미 확보된 슬롯이나 `unknown` 확정 슬롯은 덮어쓰지 않는다.
+    """
+    if not history:
+        return base_slots, {}
+    user_turns = [content.strip() for role, content in history if role == "user" and content and content.strip()]
+    if not user_turns:
+        return base_slots, {}
+    states = slot_states or {}
+    accumulated: dict[str, Any] = WelfareSlots().model_dump()
+    for utterance in user_turns:
+        extracted = extract_slots_rule(utterance).model_dump()
+        for key in PROFILE_SCALAR_KEYS:
+            if extracted.get(key) is not None:
+                accumulated[key] = extracted[key]
+        for key in PROFILE_LIST_KEYS:
+            for item in extracted.get(key, []):
+                if item and item not in accumulated[key]:
+                    accumulated[key].append(item)
+
+    merged = (base_slots or WelfareSlots()).model_dump()
+    seeded: dict[str, Any] = {}
+    for key in PROFILE_SCALAR_KEYS:
+        state_key = "region" if key in ("region_sido", "region_sigungu") else key
+        if states.get(key) == "unknown" or states.get(state_key) == "unknown":
+            continue
+        if merged.get(key) is None and accumulated.get(key) is not None:
+            merged[key] = accumulated[key]
+            seeded[key] = accumulated[key]
+    for key in PROFILE_LIST_KEYS:
+        if states.get(key) == "unknown":
+            continue
+        if not merged.get(key) and accumulated.get(key):
+            merged[key] = list(accumulated[key])
+            seeded[key] = list(accumulated[key])
+    if not seeded:
+        return base_slots, {}
+    return WelfareSlots.model_validate(merged), seeded
 
 
 def make_intent_node(intent_service: IntentService):
@@ -28,8 +81,17 @@ def make_intent_node(intent_service: IntentService):
         cleaned_text = state["cleaned_text"]
         call_state = ctx.call_state
         effective_prev = ctx.prev_slots or (call_state.slots if call_state is not None else None)
-        slots_before_resolution = effective_prev
         slot_states = call_state.slot_states if call_state is not None else None
+        effective_prev, seeded_profile = _seed_profile_slots_from_history(
+            ctx.history, effective_prev, slot_states
+        )
+        if seeded_profile and call_state is not None:
+            call_state.slots = effective_prev or call_state.slots
+            for k in seeded_profile:
+                call_state.slot_states.setdefault(k, "explicit")
+                if k in ("region_sido", "region_sigungu"):
+                    call_state.slot_states.setdefault("region", "explicit")
+        slots_before_resolution = effective_prev
         clarify_count = call_state.clarify_count if call_state is not None else 0
         t3_candidate = bool(state.get("t3_candidate"))
         t3_candidate_rule = state.get("t3_candidate_rule")
@@ -89,10 +151,10 @@ def make_intent_node(intent_service: IntentService):
                             pending_q = content
                         break
             prev_user: str | None = None
-            if pending_q and ctx.history:
+            if ctx.history:
                 for role, content in reversed(ctx.history):
-                    if role == "user":
-                        prev_user = content
+                    if role == "user" and content.strip():
+                        prev_user = content.strip()
                         break
             if prev_intent:
                 ctx_kwargs["prev_intent"] = prev_intent
@@ -139,6 +201,22 @@ def make_intent_node(intent_service: IntentService):
                 "p4_error_type": err_type,
                 "context_resolution": "p4_error",
             }
+        if (
+            not was_safety_check
+            and analysis.crisis_flag == "none"
+            and analysis.needs_followup
+            and not analysis.missing_slots
+            and UNKNOWN_REPLY_RE.search(cleaned_text)
+            and ctx_kwargs.get("prev_user_utterance")
+        ):
+            # 직전 되묻기에 '모름'으로 응답한 경우 추가 되묻기 루프 대신 직전 주제로 선안내·검색 진행
+            analysis.needs_followup = False
+            analysis.followup_question = None
+            if analysis.intent not in INFO_INTENTS:
+                analysis.intent = "ask.eligibility"
+            analysis.standalone_query = build_standalone_query(
+                ctx_kwargs["prev_user_utterance"], analysis.intent, analysis.slots
+            )
         if program and analysis.intent in INFO_INTENTS and analysis.crisis_flag == "none":
             analysis.slots = analysis.slots.model_copy(update={"service_name": program})
             analysis.pair_id = f"{analysis.intent}:{program}"

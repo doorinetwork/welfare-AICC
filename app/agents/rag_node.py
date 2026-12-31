@@ -13,6 +13,8 @@ from app.rag.age_filter import age_conflict, applicant_age
 from app.rag.debug import record, record_payload, search_stage, search_trace
 from app.rag.keywords import BROAD, KeywordFocus, compact, content_words
 from app.rag.queries import expand, rewrite
+from app.schemas.intent import SIDO_MAP, VALID_SIGUNGU_SET, starts_new_search_topic
+from app.services.pipeline_router import UNKNOWN_REPLY_RE
 from app.services.welfares import WelfareService
 
 logger = logging.getLogger("uvicorn.error")
@@ -24,6 +26,24 @@ _E2_SPEAKER_NOISE = frozenset({
     "평생", "그대로", "궁금", "운영", "여부", "혼자", "며칠", "당장", "어제", "오늘",
     "내일", "우리", "동네", "생활비", "표",
 })
+_PROFILE_FOLLOWUP_WORDS = frozenset({
+    "기초", "수급", "수급자", "기초수급", "기초수급자", "기초생활", "기초생활수급", "기초생활수급자",
+    "생계", "생계급여", "차상위", "차상위계층", "계층", "의료급여", "주거급여", "일반", "가구",
+    "혼자", "둘이", "부부", "부부가구", "집사람", "배우자", "아내", "남편", "영감", "할멈",
+    "아들", "딸", "자녀", "가족", "전세", "월세", "자가", "임대", "서류", "증명서", "소득",
+    "재산", "최대", "최소", "얼마", "비율", "금액", "그러면", "그럼", "그런데", "아니", "아니라",
+    "아니고", "글쎄", "몰라", "모르", "장애", "장애인", "중증", "경증", "등록", "등급",
+    "청년", "중장년", "노년", "살아", "살아요", "사는데",
+})
+_KNOWN_REGION_COMPACT = frozenset(
+    tok
+    for name in (*SIDO_MAP.keys(), *SIDO_MAP.values(), *VALID_SIGUNGU_SET)
+    for tok in (
+        compact(name),
+        compact(name[:-1]) if len(name) >= 3 and name.endswith(("시", "군", "구")) else "",
+    )
+    if len(tok) >= 2
+)
 POLICY_FIELDS = (
     "serv_id", "serv_nm", "url", "source", "region", "org", "summary", "target_detail",
     "criteria", "benefit", "apply_guide", "contact", "reference_year", "retrieval", "score", "rerank_score",
@@ -64,21 +84,38 @@ def _has_grounding_match(
     return False
 
 
-def _prior_user_topic_text(analysis, history) -> str | None:
-    """현재 턴이 지역 등 짧은 보완 응답이고 제도명이 비어 있으면 직전 사용자 질문의 주제를 복원."""
+def _prior_user_topic_text(analysis, history) -> tuple[str | None, bool]:
+    """현재 턴이 지역·프로필 보완, 정정, 또는 '모름' 응답이고 제도명이 비어 있으면 직전 사용자 질문의 주제를 복원.
+
+    Returns `(prior_text, replace_current)`: `replace_current=True`이면 현재 턴의 노이즈('서류 본 적 없어요',
+    '차상위가 아니라 기초수급자예요' 등)를 합치지 않고 직전 주제 발화를 검색 주제 원문으로 사용한다.
+    """
     if analysis.slots.service_name or not history:
-        return None
+        return None, False
+    if analysis.topic_changed or starts_new_search_topic(analysis.cleaned_text, None, analysis.slots):
+        return None, False
+    prior_user: str | None = None
+    for role, content in reversed(history):
+        if role == "user" and content.strip():
+            prior_user = content.strip()
+            break
+    if not prior_user:
+        return None, False
+    if UNKNOWN_REPLY_RE.search(analysis.cleaned_text):
+        return prior_user, True
     cur_region = compact(f"{analysis.slots.region_sido or ''} {analysis.slots.region_sigungu or ''}")
     cur_words = [
         w for w in content_words(analysis.cleaned_text)
-        if w not in _E2_SPEAKER_NOISE and (not cur_region or w not in cur_region)
+        if w not in _E2_SPEAKER_NOISE
+        and w not in _PROFILE_FOLLOWUP_WORDS
+        and w not in _KNOWN_REGION_COMPACT
+        and (not cur_region or w not in cur_region)
     ]
-    if cur_words:
-        return None
-    for role, content in reversed(history):
-        if role == "user" and content.strip():
-            return content.strip()
-    return None
+    if not cur_words:
+        # 현재 턴이 프로필 보완·정정('전주가 아니라 고창군', '차상위가 아니라 기초수급자', '둘이 살아요')만 담고 있으면
+        # 직전 사용자 발화의 주제를 복원한다(직전 발화에 남아 있던 옛 지역·수급 단어는 슬롯 필터에 위임).
+        return prior_user, (analysis.intent == "ctrl.correct" or bool(content_words(analysis.cleaned_text)))
+    return None, False
 
 
 def make_rag_node(rag_service: Any, *, debug: bool = False):
@@ -97,12 +134,19 @@ def make_rag_node(rag_service: Any, *, debug: bool = False):
             focus = KeywordFocus()
             age = applicant_age(analysis)
             failure = "no_evidence"
-            prior_topic = _prior_user_topic_text(analysis, ctx.history)
-            effective_analysis = (
-                analysis.model_copy(update={"cleaned_text": f"{prior_topic} {analysis.cleaned_text}".strip()})
-                if prior_topic
-                else analysis
-            )
+            prior_topic, replace_cur = _prior_user_topic_text(analysis, ctx.history)
+            if prior_topic:
+                effective_text = prior_topic if replace_cur else f"{prior_topic} {analysis.cleaned_text}".strip()
+                # 정정(ctrl.correct) 직후 직전 발화에 있던 옛 지역·배제어가 KeywordFocus에 혼입되지 않도록 제거
+                if replace_cur and analysis.slots.region_sigungu:
+                    effective_text = " ".join(
+                        tok for tok in effective_text.split()
+                        if compact(tok).rstrip("시군구에서의로은는이가") not in _KNOWN_REGION_COMPACT
+                        and compact(tok) not in _KNOWN_REGION_COMPACT
+                    ) or prior_topic
+                effective_analysis = analysis.model_copy(update={"cleaned_text": effective_text})
+            else:
+                effective_analysis = analysis
             if rag_service is not None and hasattr(rag_service, "search_welfare"):
                 try:
                     record("context_resolution", "completed", outcome=state.get("context_resolution"))
