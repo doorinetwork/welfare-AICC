@@ -101,11 +101,17 @@ def make_output_node(
         compact_raw = "".join(raw_answer.split())
         req_program = "".join((decision.analysis.slots.service_name or "").split())
         _GENERIC_NM_TOKENS = frozenset({"지원", "사업", "서비스", "급여", "이용", "제도", "대상", "노인", "사회활동"})
+        exact_mentioned_hits: list[dict[str, Any]] = []
         mentioned_hits: list[dict[str, Any]] = []
         other_hits: list[dict[str, Any]] = []
         for hit in hits:
             name = (hit.get("serv_nm") or "").strip()
             compact_name = "".join(name.split())
+            org_name = "".join((hit.get("org") or "").split())
+            region_tokens = [
+                rt for rt in (hit.get("region") or "").split()
+                if len(rt) >= 2 and rt.endswith(("구", "군", "시"))
+            ]
             tokens = [
                 t for t in name.replace("·", " ").replace("(", " ").replace(")", " ").split()
                 if len(t) >= 2 and t not in _GENERIC_NM_TOKENS
@@ -116,18 +122,29 @@ def make_output_node(
                 for sub in re.findall(r"\(([가-힣]{3,16})\)", benefit_text)
                 if sub.strip() not in _GENERIC_NM_TOKENS
             ]
-            is_mentioned = bool(
+            org_matched = bool(
+                (org_name and org_name in compact_raw)
+                or any(f"{rt[:-1]}청" in compact_raw or f"{rt}청" in compact_raw for rt in region_tokens)
+            )
+            exact_matched = bool(
                 (compact_name and compact_name in compact_raw)
+                or org_matched
+            )
+            is_mentioned = bool(
+                exact_matched
                 or (req_program and compact_name and req_program in compact_name)
                 or any(tok in compact_raw for tok in tokens)
                 or any(sub in compact_raw for sub in sub_names)
                 or ("주택연금" in compact_raw and "주택담보노후연금" in compact_name)
                 or ("문화누리" in compact_raw and "통합문화이용권" in compact_name)
             )
+            if exact_matched:
+                exact_mentioned_hits.append(hit)
             (mentioned_hits if is_mentioned else other_hits).append(hit)
+        prioritized_hits = exact_mentioned_hits or mentioned_hits
         mentioned_phones: list[str] = []
         all_hit_phones: list[str] = []
-        for bucket, is_m in ((mentioned_hits, True), (other_hits, False)):
+        for bucket, is_m in ((prioritized_hits, True), (mentioned_hits, False), (other_hits, False)):
             for hit in bucket:
                 for field in ("contact", "apply_guide"):
                     for phone in extract_official_phones(str(hit.get(field) or "")):

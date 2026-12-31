@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 import re
 import time
@@ -35,6 +36,7 @@ from app.schemas.intent import (
     NO_ALONE_RE,
     NON_SEARCH_INTENTS,
     POLICY,
+    PROGRAM_ALIASES,
     SUB_DISTRICTS,
     IntentAnalysisResult,
     UnifiedLLMOutput,
@@ -57,6 +59,48 @@ if TYPE_CHECKING:
     from app.core.settings import Settings
 
 LOCAL_REGION_REQUIRED_RE = re.compile(r"(?:지자체|우리\s*동네|시청|구청|군청|도청|지역별)")
+REGION_DEPENDENT_PROMPT_RE = re.compile(r"지역에\s*따라|지자체(?:마다|별로)|거주(?:하시는)?\s*지역")
+_SERVICE_GROUND_STOPWORDS = frozenset({
+    "노인", "어르신", "청년", "아동", "장애인", "지원", "서비스", "사업", "급여",
+    "제도", "보험", "수당", "혜택", "시범", "일반", "공급", "특별", "맞춤",
+})
+
+
+def _is_service_grounded_in_text(service_name: str, text: str) -> bool:
+    """LLM이 단독 추출한 제도명이 발화(또는 직전 발화)에 실제 근거가 있는지 판별한다.
+
+    STT 오타(예: '기초연근'→'기초연금')는 유사도 매칭으로 허용하고,
+    문맥과 전혀 무관한 제도명 환각(예: 문짝 수리 문의에 '노인장기요양보험')은 차단한다.
+    """
+    if not service_name or not text:
+        return True
+    compact_text = re.sub(r"[^가-힣a-z0-9]", "", text.casefold())
+    if not compact_text:
+        return True
+    candidates = [service_name]
+    for alias, canonical in PROGRAM_ALIASES.items():
+        if canonical == service_name:
+            candidates.append(alias)
+    raw_words = re.findall(r"[가-힣a-z0-9]{2,}", text.casefold())
+    for cand in candidates:
+        compact_cand = re.sub(r"[^가-힣a-z0-9]", "", cand.casefold())
+        if len(compact_cand) >= 2 and compact_cand in compact_text:
+            return True
+        tokens = [
+            t for t in content_words(cand)
+            if len(t) >= 2 and t not in _SERVICE_GROUND_STOPWORDS
+        ]
+        for part in re.findall(r"[가-힣]{2,}", cand):
+            if part not in _SERVICE_GROUND_STOPWORDS and part not in tokens:
+                tokens.append(part)
+        for tok in tokens:
+            if tok in compact_text:
+                return True
+            if len(tok) >= 3 and any(
+                difflib.SequenceMatcher(None, tok, w).ratio() >= 0.72 for w in raw_words if len(w) >= 2
+            ):
+                return True
+    return False
 GENERIC_PENSION_RE = re.compile(r"(?<!\w)연금(?:은|이|을|도|만|처럼|같은)?(?!\w)")
 PAYMENT_SCHEDULE_RE = re.compile(
     r"(?:언제\s*(?:들어|나와|나오|지급|받)|지급\s*(?:일|날짜|시기)|입금\s*(?:일|날짜))"
@@ -101,7 +145,12 @@ INTENT_QUERY_SUFFIX = {
 
 # M1: 대명사·생략 발화를 누적 프로필과 현재 용건으로 합쳐 RAG 검색용 자립형 질의로 재작성
 def build_standalone_query(
-    cleaned_text: str, intent: str, slots: WelfareSlots, *, purpose: str | None = None,
+    cleaned_text: str,
+    intent: str,
+    slots: WelfareSlots,
+    *,
+    purpose: str | None = None,
+    context_text: str = "",
 ) -> Optional[str]:
     if intent not in INFO_INTENTS and intent != "ctrl.correct":
         return None
@@ -132,7 +181,7 @@ def build_standalone_query(
         parts.append(f"{slots.utility_type} 요금감면")
     elif not slots.service_name:
         current_topic = search_topic_text(cleaned_text)
-        focus = "".join(current_topic.casefold().split())
+        focus = "".join(f"{current_topic} {context_text}".casefold().split())
         region_compact = "".join(f"{slots.region_sido or ''}{slots.region_sigungu or ''}".casefold().split())
         explicit_terms: list[str] = []
         for keyword in slots.query_keywords:
@@ -153,6 +202,9 @@ def build_standalone_query(
             parts.extend(dict.fromkeys(explicit_terms))
         elif slots.interest_theme:
             parts.extend(slots.interest_theme)
+            # 특정 제도 자격·금액·신청·연락처 문의인데 키워드가 비어 있으면 원문 주제를 함께 보존
+            if purpose is None and current_topic and intent in ("ask.eligibility", "ask.amount", "ask.apply", "ask.contact"):
+                parts.append(current_topic)
         elif purpose is None and cleaned_text:
             parts.append(current_topic)
     if not parts and purpose is None:
@@ -226,7 +278,7 @@ def build_unified_system_prompt(policy: dict = POLICY) -> str:
         "- none (일반 복지 상담 — 절대 위기로 오탐하지 말 것, crisis_rule=null):",
         "  · 일상 과장 관용구 + 정상 복지 질문('아이고 허리 아파 죽겠네, 무릎 수술비 좀 알려줘', '피곤해 죽겠네 기초연금 알려줘', '물가 올라 힘들어 죽겠네 생계급여 알려줘', '답답해 죽겠네 언제 입금돼요').",
         "  · 이사·임대주택 입주 준비의 '짐 정리', 이미 별세한 가족의 장제급여 문의, 이사·입원 등 정상 사유로 인한 도시락·돌봄 중단 문의, 예방·대비 목적의 미래 실직/지원금 문의 및 종사자 사전 학습 질문, 수급 자격 상실 질문('일하면 연금 뺏기나요?').",
-        "  · 제3자 자원봉사·후원·기부, 노인학대 예방·신고의무자 교육 자료 문의, 아파트 예정 정전·단수·배관 공사 공지, 과거에 이미 복구된 고장, 내시경 금식·치아/장염 등 의료적 식사 불가, 부상·질병·돌봄 공백 등 생활 불편에 대한 일반 복지·돌봄 서비스 문의, 그 외 일반 복지 상담 전체.",
+        "  · 제3자 자원봉사·후원·기부, 노인학대 예방·신고의무자 교육 자료 문의, 치매 어르신의 이상행동(소리 지름·팔 휘두름 등 치매 증상)에 대한 목욕·방문돌봄 신청 문의, 아파트 예정 정전·단수·배관 공사 공지, 과거에 이미 복구된 고장, 내시경 금식·치아/장염 등 의료적 식사 불가, 부상·질병·돌봄 공백 등 생활 불편에 대한 일반 복지·돌봄 서비스 문의, 그 외 일반 복지 상담 전체.",
         "",
         "[5. 재질문(needs_followup) 기준 — 검색이 불가능한 경우에만 true]",
         "- ask.contact와 일반 중앙 ask.apply는 반드시 false.",
@@ -536,6 +588,8 @@ class IntentService:
         cleaned_text: str,
         slot_states: Optional[dict[str, str]],
         clarify_count: int,
+        *,
+        pending_followup_question: Optional[str] = None,
     ) -> tuple[list[str], Optional[str]]:
         if intent not in INFO_INTENTS:
             return [], None
@@ -571,7 +625,14 @@ class IntentService:
             required = [r for r in required if r != "service_name"]
         if (
             intent != "ask.contact"
-            and LOCAL_REGION_REQUIRED_RE.search(cleaned_text)
+            and (
+                LOCAL_REGION_REQUIRED_RE.search(cleaned_text)
+                or (
+                    not svc
+                    and pending_followup_question
+                    and REGION_DEPENDENT_PROMPT_RE.search(pending_followup_question)
+                )
+            )
             and svc not in coexisting
         ):
             required.append("region")
@@ -600,6 +661,8 @@ class IntentService:
         t0: float,
         slot_states: Optional[dict[str, str]] = None,
         clarify_count: int = 0,
+        prev_user_utterance: Optional[str] = None,
+        pending_followup_question: Optional[str] = None,
     ) -> IntentAnalysisResult:
         try:
             parsed = UnifiedLLMOutput.model_validate_json(raw_content)
@@ -639,6 +702,17 @@ class IntentService:
         if not rule_slots.service_name and (
             (topic_changed and parsed.slots.service_name == prev_service)
             or set(MEDICAL_SEARCH_TERMS).intersection(rule_slots.query_keywords)
+        ):
+            parsed.slots.service_name = None
+        # LLM이 발화·직전 발화에 전혀 근거 없는 제도명(예: 문짝 수리에 '노인장기요양보험')을 환각한 경우 제거
+        if (
+            parsed.slots.service_name
+            and not rule_slots.service_name
+            and parsed.slots.service_name != prev_service
+            and not _is_service_grounded_in_text(
+                parsed.slots.service_name,
+                f"{cleaned_text} {prev_user_utterance or ''}".strip(),
+            )
         ):
             parsed.slots.service_name = None
         # 현재 수급 배경절("~받고 있는데")의 급여명이 별도 요금 항목 문의를 가로채지 않도록 방어
@@ -733,7 +807,12 @@ class IntentService:
         else:
             # 3.3C 페어 표 기반 필수 슬롯 검증 (1번에 1개, 1차 선안내-후질문 / 2차 패러프레이즈)
             pair_missing, pair_question = self._evaluate_pair_requirements(
-                parsed.intent, final_slots, cleaned_text, slot_states, effective_clarify
+                parsed.intent,
+                final_slots,
+                cleaned_text,
+                slot_states,
+                effective_clarify,
+                pending_followup_question=pending_followup_question,
             )
             if pair_missing and effective_clarify < max_clarify:
                 needs_followup = True
@@ -767,7 +846,12 @@ class IntentService:
             if final_slots.service_name and parsed.intent in INFO_INTENTS
             else parsed.intent
         )
-        standalone_query = build_standalone_query(cleaned_text, parsed.intent, final_slots)
+        standalone_query = build_standalone_query(
+            cleaned_text,
+            parsed.intent,
+            final_slots,
+            context_text="" if topic_changed else (prev_user_utterance or ""),
+        )
 
         return IntentAnalysisResult(
             cleaned_text=cleaned_text,
@@ -841,7 +925,15 @@ class IntentService:
                     continue
                 raise
         return self._finalize_result(
-            cleaned_text, raw, prev_slots, rule_slots, t0, slot_states=slot_states, clarify_count=clarify_count
+            cleaned_text,
+            raw,
+            prev_slots,
+            rule_slots,
+            t0,
+            slot_states=slot_states,
+            clarify_count=clarify_count,
+            prev_user_utterance=prev_user_utterance,
+            pending_followup_question=pending_followup_question,
         )
 
     # 비동기 방식 발화 분석 (FastAPI SSE 스트리밍 에이전트용 — 재시도 포함 단일 총시간 마감 적용)
@@ -903,7 +995,15 @@ class IntentService:
         except TimeoutError as exc:
             raise P4ResponseError(f"P4 총시간 마감 초과({deadline_sec:.1f}s)") from exc
         return self._finalize_result(
-            cleaned_text, raw, prev_slots, rule_slots, t0, slot_states=slot_states, clarify_count=clarify_count
+            cleaned_text,
+            raw,
+            prev_slots,
+            rule_slots,
+            t0,
+            slot_states=slot_states,
+            clarify_count=clarify_count,
+            prev_user_utterance=prev_user_utterance,
+            pending_followup_question=pending_followup_question,
         )
 
     # 서버 기동 시 P4(Ollama) 모델 예열 — 첫 통화 콜드 스타트 방지용 (생성 토큰 0)

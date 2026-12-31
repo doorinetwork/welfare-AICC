@@ -23,7 +23,7 @@ from app.schemas.intent import (
     WelfareSlots,
     extract_slots_rule,
 )
-from app.services.intent_service import P4_RECOVERABLE_ERRORS, IntentService, build_standalone_query
+from app.services.intent_service import DIRECT_REPEAT_RE, P4_RECOVERABLE_ERRORS, IntentService, build_standalone_query
 from app.services.pipeline_router import UNKNOWN_REPLY_RE, build_p4_error_fallback_analysis
 
 logger = logging.getLogger("uvicorn.error")
@@ -80,6 +80,21 @@ def make_intent_node(intent_service: IntentService):
         ctx = runtime.context
         cleaned_text = state["cleaned_text"]
         call_state = ctx.call_state
+        # 대화 이력이 전달되었으나 새 CallState로 초기화된 경우 턴 수와 연속 되묻기 횟수를 이력에서 복원
+        if call_state is not None and ctx.history and call_state.turn_id <= 1:
+            prior_user_turns = sum(1 for role, content in ctx.history if role == "user" and content and content.strip())
+            if prior_user_turns > 0:
+                call_state.turn_id = prior_user_turns + 1
+            if call_state.clarify_count == 0:
+                trailing_q = 0
+                for role, content in reversed(ctx.history):
+                    if role == "assistant":
+                        if "?" in (content or ""):
+                            trailing_q += 1
+                        else:
+                            break
+                if trailing_q > 0:
+                    call_state.clarify_count = trailing_q
         effective_prev = ctx.prev_slots or (call_state.slots if call_state is not None else None)
         slot_states = call_state.slot_states if call_state is not None else None
         effective_prev, seeded_profile = _seed_profile_slots_from_history(
@@ -204,12 +219,15 @@ def make_intent_node(intent_service: IntentService):
         if (
             not was_safety_check
             and analysis.crisis_flag == "none"
-            and analysis.needs_followup
-            and not analysis.missing_slots
             and UNKNOWN_REPLY_RE.search(cleaned_text)
+            and not DIRECT_REPEAT_RE.search(cleaned_text)
             and ctx_kwargs.get("prev_user_utterance")
+            and (
+                (analysis.needs_followup and not analysis.missing_slots)
+                or analysis.intent in ("ctrl.repeat", "chitchat")
+            )
         ):
-            # 직전 되묻기에 '모름'으로 응답한 경우 추가 되묻기 루프 대신 직전 주제로 선안내·검색 진행
+            # 직전 되묻기에 '모름'으로 응답한 경우 추가 되묻기나 ctrl.repeat 오분류 대신 직전 주제로 선안내·검색 진행
             analysis.needs_followup = False
             analysis.followup_question = None
             if analysis.intent not in INFO_INTENTS:

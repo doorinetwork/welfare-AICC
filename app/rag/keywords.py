@@ -16,6 +16,12 @@ GENERIC = SEARCH_STOPWORDS | {
 # These words help retrieval but do not identify a program on their own.
 BROAD = {"의료비", "수술", "수술비", "연금", "요금", "감면", "할인", "대출", "자금", "교육",
          "주거", "의료", "생활", "보조", "건강", "돌봄", "장애인", "저소득", "소득", "구입"}
+# 화자·가족 호칭·한글 나이 수사는 프로그램 주제어가 아니므로 KeywordFocus 리랭커 질의 확장에서 제외
+_FOCUS_SPEAKER_NOISE = frozenset({
+    "혼자", "옆집", "할머니", "할아버지", "어머니", "아버지", "엄마", "아빠", "부모", "부모님",
+    "이모", "고모", "삼촌", "며느리", "사위", "아들", "딸", "남편", "아내", "동생", "손주", "자녀",
+    "스물", "서른", "마흔", "쉰", "예순", "일흔", "여든", "아흔",
+})
 
 
 def compact(value: str) -> str:
@@ -32,6 +38,10 @@ NEGATED = re.compile(
     r"\s*(?:은|는|을|를|이|가)?\s*(?:안\s*(?:했|해|하|받)|못\s*(?:했|받)|"
     r"(?:받지|하지)\s*않|아니|아닌|아닙|아냐|제외|빼고)"
 )
+PAST_SURGERY_BG = re.compile(
+    r"\s*(?:을|를)?\s*(?:하고\s*나서|받고\s*나서|받은\s*(?:뒤|후)|한\s*(?:뒤|후)|이후(?:에)?|끝나고)"
+)
+SURGERY_SUPPORT_ASK = re.compile(r"수술\s*비|수술\s*지원|인공\s*관절\s*지원|수술[^\n]{0,12}(?:보태|얼마|지원)")
 SITE_GROUPS = {"무릎": ("무릎",), "허리": ("허리", "척추"), "개안": ("개안", "눈", "백내장", "녹내장")}
 
 
@@ -41,6 +51,9 @@ def surgery_sites(text: str) -> set[str] | None:
     sites = set()
     found = False
     for match in PROCEDURE.finditer(topic):
+        if PAST_SURGERY_BG.match(topic, match.end()) and not SURGERY_SUPPORT_ASK.search(topic):
+            # 이미 끝난 수술 경과를 배경으로 돌봄·생활지원을 묻는 경우 수술비 전용 strict 필터를 걸지 않음
+            continue
         found = True
         if NEGATED.match(topic, match.end()):
             continue
@@ -90,10 +103,16 @@ class KeywordFocus:
                 last_noun = re.sub(r"(?:이랑|하고|에서|으로|은|는|이|가|을|를|도|만|랑|와|과|에|의)$", "", raw_nouns[-1])
                 if len(last_noun) >= 2 and last_noun not in BROAD and last_noun not in GENERIC:
                     excluded_compounds.append(compact(last_noun))
-        correction = re.split(r"(?:이?아니라|이?아니고|제외하고|빼고)", topic)
-        if len(correction) > 1:
-            before += " " + " ".join(correction[:-1])
-            topic = correction[-1]
+        # 문장 끝 해명 부정('~건 아니고요', '~게 아니고요')은 앞 문장 전체를 배제하지 않도록 제외하고,
+        # 같은 문장 내 명시 교체('A가 아니라 B', 'A 제외하고 B', 'A 빼고 B')만 배제 처리한다.
+        inline_corr = re.search(r"(?<!건\s)(?<!것은\s)(?<!게\s)(?<!거\s)(?:이?아니라|제외하고|빼고|(?<![가-힣])이?아니고(?!요\b|[.!?]))", topic)
+        if inline_corr is not None:
+            pre_corr = topic[:inline_corr.start()]
+            # 직전 문장/절 경계 이후의 대상만 배제어로 취하고 앞선 문장의 주제어는 유지한다.
+            prev_clause = re.split(r"[.!?]\s*", pre_corr)[-1].strip()
+            prior_sentences = pre_corr[: max(0, len(pre_corr) - len(prev_clause))].strip()
+            before += " " + prev_clause
+            topic = f"{prior_sentences} {topic[inline_corr.end():]}".strip()
         sites = surgery_sites(topic)
         if sites is not None:
             if not sites:
@@ -101,7 +120,7 @@ class KeywordFocus:
             parts = tuple(alias for site in sorted(sites) for alias in SITE_GROUPS[site])
             return cls((parts, ("수술",)), strict=True, ambiguous=len(sites) > 1)
 
-        words = content_words(topic)
+        words = tuple(w for w in content_words(topic) if w not in _FOCUS_SPEAKER_NOISE)
         if not words and not before and not excluded_compounds:
             return cls()
         if excluded_compounds:

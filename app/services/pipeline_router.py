@@ -78,8 +78,18 @@ def infer_missing_slots_from_question(question: Optional[str]) -> list[str]:
 # 사례 5: 동문서답·오인식을 지적하는 발화 감지 (ctrl.correct 제외, 2턴 이후 이해 실패 자동 누적)
 MISUNDERSTAND_SIGNAL_RE = re.compile(
     r"(?:내\s*말\s*못\s*알아들|말귀(?:를)?\s*못\s*알아|엉뚱한\s*소리|동문서답|"
+    r"(?:자꾸\s*)?딴소리(?:만)?|무슨\s*말인지\s*(?:하나도\s*)?모르겠|"
     r"그\s*말이\s*아니라|전혀\s*다른\s*(?:얘기|소리|답)|무슨\s*소리(?:야|예요|인가요)|"
     r"기계가\s*귀먹었|못\s*알아듣네)"
+)
+# 실시간 현장 현황(대기 인원·혼잡도·오늘/내일 식단) 및 미발표 미래 연도 급여 기준 즉시 확인 불가(E2)
+REALTIME_OR_FUTURE_E2_RE = re.compile(
+    r"(?:(?:지금|현재)\s*(?:기다리는\s*사람|대기\s*(?:인원|몇\s*명|줄|시간)|혼잡|몇\s*명이나\s*(?:있|대기))|"
+    r"(?:내후년|다다음\s*해|내년\s*202[7-9]년|202[7-9]년)[^\n]{0,28}(?:얼마(?:로|나)?\s*(?:오르|인상|되|돼|받)|인상\s*(?:액|률|폭)))"
+)
+REALTIME_OR_FUTURE_E2_MSG = (
+    "실시간 현장 현황이나 아직 발표되지 않은 미래 연도 기준은 자료에서 확인하기 어렵습니다. "
+    "관할 주민센터나 보건복지상담센터 129로 문의해 주세요. 번호는 129입니다."
 )
 
 
@@ -914,11 +924,13 @@ def decide_route(
 
     # 3. 2순위(이해 실패·대화 정체): 정정(ctrl.correct) 제외 이해 실패(용건 2·전체 3), 4턴 대화 정체, STT 3회 실패 (R9)
     if call_state is not None and analysis.intent != "ctrl.correct":
-        if call_state.turn_id > 1 and MISUNDERSTAND_SIGNAL_RE.search(analysis.cleaned_text):
+        has_misunderstand = call_state.turn_id > 1 and bool(MISUNDERSTAND_SIGNAL_RE.search(analysis.cleaned_text))
+        if has_misunderstand:
             call_state.record_misunderstand()
         if (
             call_state.topic_misunderstand_count >= int(thresholds.get("misunderstand_per_topic", 2))
             or call_state.misunderstand_count >= int(thresholds.get("misunderstand_per_call", 3))
+            or (has_misunderstand and call_state.clarify_count >= 2)
             or call_state.same_topic_turns >= int(thresholds.get("same_topic_stall_turns", 4))
             or call_state.stt_fail_count >= int(thresholds.get("stt_fail_limit", 3))
         ):
@@ -1041,6 +1053,17 @@ def decide_route(
             exit_code="E2",
             should_call_agent=False,
             direct_response=templates["reject_out_of_scope"],
+            analysis=analysis,
+        )
+
+    # 5-1. 실시간 현장 현황(대기 인원 등) · 미발표 미래 연도 급여 인상액 즉시 확인 불가 안내 (E2)
+    if REALTIME_OR_FUTURE_E2_RE.search(analysis.cleaned_text):
+        return RouteDecision(
+            action="direct_reply",
+            route="unknown",
+            exit_code="E2",
+            should_call_agent=False,
+            direct_response=REALTIME_OR_FUTURE_E2_MSG,
             analysis=analysis,
         )
 
