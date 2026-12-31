@@ -338,14 +338,50 @@ FORBIDDEN_ASK_LABEL_MAP = {
     "상세주소": "상세주소",
 }
 
-# --- Regex patterns aligned with v2.5.1 spec & validate_golden_v1_3.py ---
-HYPHEN_PHONE_RE = re.compile(r"(?<!\d)(?:0\d{1,2}-\d{3,4}-\d{4}|1[568]\d{2}-\d{4})(?!\d)")
+# --- Regex patterns aligned with v2.5.1 spec & output_guard.py (3-group unit exclusion + volume/mass/area units) ---
+_SHORT_PHONE_CODES = (
+    r"107|109|110|112|119|120|121|123|126|129|132|"
+    r"1308|1339|1345|1350|1355|1357|1366|1388|1397|1523"
+)
+_SHORT_PHONE_GROUP1_UNITS = (
+    r"%|퍼센트|만\s*(?:원|명|가구|건|개|호)|억\s*원|천\s*원|"
+    r"여\s*(?:명|개|곳|건|원|만|가구|세대)|"
+    r"개월|시간|가구|세대|개소|번지|유형|등급|회차|인분|병상|"
+    r"리터|톤|킬로|제곱미터|세제곱미터"
+)
+_SHORT_PHONE_PARTICLE_TAIL = (
+    r"(?=$|[^가-힣]|이|가|은|는|을|를|의|에|으로|로|과|와|도|만|"
+    r"부터|까지|이상|이하|미만|초과|이내|씩|간|째|짜리|입니다|이에요|예요|이고|이며|인데|정도|가량|넘게|쯤)"
+)
+_SHORT_PHONE_GROUP2_UNITS = (
+    r"(?:원|만|천|억|세|살|년|달|주|일|분|초|회|차|매|장|명|건|개|곳|호|층|동|평|점|배)"
+    + _SHORT_PHONE_PARTICLE_TAIL
+)
+_SHORT_PHONE_GROUP3_ATTACHED_UNITS = (
+    r"(?:위|등|종|조|인)" + _SHORT_PHONE_PARTICLE_TAIL
+)
+_SHORT_PHONE_GUARD = (
+    r"(?![.,]\d)(?!-\d)"
+    r"(?!\s*(?:" + _SHORT_PHONE_GROUP1_UNITS + r"))"
+    r"(?!\s*" + _SHORT_PHONE_GROUP2_UNITS + r")"
+    r"(?!" + _SHORT_PHONE_GROUP3_ATTACHED_UNITS + r")"
+)
+HYPHEN_PHONE_RE = re.compile(
+    r"(?<!\d)(?<!\d[.,])(?:0\d{1,2}-\d{3,4}-\d{4}|0(?:2|[3-6][1-5])-120|1[568]\d{2}-\d{4})(?!\d)"
+)
 SHORT_PHONE_RE = re.compile(
-    r"(?<!\d)(1355|1339|1350|1397|1523|129|123|121|109|119|112|132)(?=\s*(?:번|으로|로|에|전화|,|·|\.|!|\?|$|\)))"
+    r"(?<!\d)(?<!\d[.,])(?<!\d-)(" + _SHORT_PHONE_CODES + r")"
+    + _SHORT_PHONE_GUARD
+    + r"(?=\s*(?:번|으로|로|에|전화|,|·|\.|!|\?|$|\)))"
 )
 REPEAT_SHORT_PHONE_RE = re.compile(r"(?<![\d,])(\d{3,4})\s*,\s*\1(?!\d)")
 ALL_KNOWN_PHONE_RE = re.compile(
-    r"(?<!\d)(?:0\d{1,2}-\d{3,4}-\d{4}|1[568]\d{2}-\d{4}|1355|1339|1350|1397|1523|129|123|121|109|119|112|132)(?!\d)"
+    r"(?<!\d)(?<!\d[.,])(?:"
+    r"0\d{1,2}-\d{3,4}-\d{4}"
+    r"|0(?:2|[3-6][1-5])-120"
+    r"|1[568]\d{2}-\d{4}"
+    r"|(?<!\d-)(?:" + _SHORT_PHONE_CODES + r")" + _SHORT_PHONE_GUARD
+    + r")(?!\d)"
 )
 
 PII_RRN_RE = re.compile(r"(?<!\d)\d{6}\s*-\s*[1-4]\d{6}(?!\d)")
