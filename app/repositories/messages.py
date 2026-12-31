@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+from pydantic import ValidationError
 from sqlalchemy import Connection, RowMapping, case, func, insert, select, update
 
 from app.db.message_checkpoints import MessageCheckpoints
 from app.models.conversation import Conversation
 from app.models.message import Message
 from app.models.session import ClientSession
+from app.schemas.call_state import CallState
 from app.schemas.conversations import ConversationStatus, ConversationTopic
+from app.schemas.handoff import HandoffRecord
 from app.schemas.messages import MessageResponse, MessageRole, MessageStatus
 from app.services.errors import ServiceError
 
@@ -17,6 +21,7 @@ if TYPE_CHECKING:
     from app.db.connection import Database
 
 
+logger = logging.getLogger('uvicorn.error')
 _MESSAGE_FIELDS = (Message.id, Message.role, Message.sequence_no, Message.status)
 _IN_PROGRESS = (MessageStatus.PENDING, MessageStatus.PROCESSING)
 
@@ -186,9 +191,51 @@ class MessageRepository:
                     history.extend((('user', user), ('assistant', answer)))
             return history
 
+    def load_call_state(self, conversation_id: UUID) -> CallState | None:
+        with self.db.read() as conn:
+            payload = self.checkpoints.load_call_state(self.checkpoints.bind(conn), conversation_id)
+        if payload is None:
+            return None
+        try:
+            return CallState.from_metadata(payload)
+        except ValidationError:
+            logger.warning('저장된 CallState 복원 실패 → 이력 기반 재초기화 conversation_id=%s', conversation_id)
+            return None
+
+    def save_call_state(self, conversation_id: UUID, call_state: CallState) -> None:
+        with self.db.write() as conn:
+            self.checkpoints.save_call_state(
+                self.checkpoints.bind(conn), conversation_id, call_state.to_metadata(),
+            )
+
+    def load_handoff(self, conversation_id: UUID) -> HandoffRecord | None:
+        exists_query = select(Conversation.id).where(
+            Conversation.id == conversation_id,
+            Conversation.deleted_at.is_(None),
+        )
+        with self.db.read() as conn:
+            if conn.execute(exists_query).scalar_one_or_none() is None:
+                return None
+            payload = self.checkpoints.load_handoff(self.checkpoints.bind(conn), conversation_id)
+        if payload is None:
+            return None
+        try:
+            return HandoffRecord.model_validate(payload)
+        except ValidationError:
+            logger.warning('저장된 HandoffRecord 복원 실패 conversation_id=%s', conversation_id)
+            return None
+
+    def save_handoff(self, conversation_id: UUID, record: HandoffRecord) -> None:
+        with self.db.write() as conn:
+            self.checkpoints.save_handoff(
+                self.checkpoints.bind(conn), conversation_id, record.model_dump(mode='json'),
+            )
+
     def transition(
         self, conversation_id: UUID, message_id: UUID, status: MessageStatus, content: str | None = None,
         *, conversation_topic: ConversationTopic | None = None,
+        call_state: CallState | None = None,
+        handoff_record: HandoffRecord | None = None,
     ) -> MessageResponse | None:
         allowed = {
             MessageStatus.PROCESSING: (MessageStatus.PENDING,),
@@ -210,8 +257,20 @@ class MessageRepository:
             row = conn.execute(query).mappings().one_or_none()
             if row is None:
                 return None
-            if content is not None:
-                self.checkpoints.save(self.checkpoints.bind(conn), conversation_id, message_id, content)
+            saver = (
+                self.checkpoints.bind(conn)
+                if (
+                    content is not None
+                    or (status == MessageStatus.COMPLETED and (call_state is not None or handoff_record is not None))
+                )
+                else None
+            )
+            if content is not None and saver is not None:
+                self.checkpoints.save(saver, conversation_id, message_id, content)
             if status == MessageStatus.COMPLETED:
+                if call_state is not None and saver is not None:
+                    self.checkpoints.save_call_state(saver, conversation_id, call_state.to_metadata())
+                if handoff_record is not None and saver is not None:
+                    self.checkpoints.save_handoff(saver, conversation_id, handoff_record.model_dump(mode='json'))
                 self._touch_conversation(conn, conversation_id, topic=conversation_topic)
             return MessageResponse.model_validate(dict(row, content=content))
