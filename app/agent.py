@@ -16,10 +16,10 @@ from app.agents import CounselGraph, TurnContext, initial_state
 from app.core.models import make_model
 from app.guardrails import GuardrailError
 from app.rag.debug import SearchTrace
-from app.schemas.agent import AskResponse, Validation
+from app.schemas.agent import AskResponse, HandoffStatus, Validation
 from app.schemas.call_state import CallState
 from app.schemas.conversations import ConversationTopic
-from app.schemas.intent import WelfareSlots
+from app.schemas.intent import RouteDecision, WelfareSlots
 from app.services.ack_agent import AckAgent
 from app.services.chat import sse_event
 from app.services.errors import ServiceError, llm_error, safe_diagnostic
@@ -60,10 +60,26 @@ class AgentService:
         )
         self._compiled_graph = self.counsel_graph.compile()
 
-    # 최종 응답을 AskResponse 계약에 맞춰 SSE done 이벤트로 직렬화
+    @staticmethod
+    def _handoff_status_from_decision(decision: RouteDecision | None) -> HandoffStatus | None:
+        if decision is None:
+            return None
+        trace = decision.turn_trace or {}
+        return HandoffStatus(
+            route=decision.route,
+            exit_code=decision.exit_code,
+            escalate_to_human=bool(decision.escalate_to_human),
+            escalation_tier=decision.escalation_tier,
+            escalation_rule=decision.escalation_rule,
+            crisis_suspect_flag=bool(decision.crisis_suspect_flag),
+            p4_error=bool(trace.get("p4_error", False)),
+        )
+
+    # 최종 응답을 AskResponse 계약에 맞춰 SSE done 이벤트로 직렬화 (handoff_summary는 절대 포함하지 않음)
     def _done_event(
         self, request_id: str, answer: str, meter: Meter, ack: str | None = None,
         conversation_topic: ConversationTopic | None = None,
+        handoff: HandoffStatus | None = None,
     ) -> str:
         response = AskResponse(
             request_id=request_id,
@@ -73,9 +89,15 @@ class AgentService:
             latency_ms=meter.summary()["latency_ms"],
             ack=ack,
             conversation_topic=conversation_topic,
+            handoff=handoff,
         )
+        exclude: set[str] = set()
+        if conversation_topic is None:
+            exclude.add("conversation_topic")
+        if handoff is None:
+            exclude.add("handoff")
         return sse_event(
-            "done", response.model_dump(mode="json", exclude={"conversation_topic"} if conversation_topic is None else None),
+            "done", response.model_dump(mode="json", exclude=exclude or None),
         )
 
     # LangGraph 멀티 노드 실행 결과를 SSE 이벤트(delta / done / error)로 스트리밍 반환
@@ -89,6 +111,7 @@ class AgentService:
         prev_slots: WelfareSlots | None = None,
         call_state: CallState | None = None,
         call_mode: bool = False,
+        on_decision: Callable[[RouteDecision], None] | None = None,
     ) -> AsyncGenerator[str, None]:
         request_id = request_id or str(uuid4())
         meter = meter or Meter(self.settings)
@@ -146,10 +169,15 @@ class AgentService:
             yield sse_event("error", ServiceError("INTERNAL_ERROR", "internal_error").envelope())
             return
 
+        decision = final_event.get("decision")
+        if decision is not None and on_decision is not None:
+            on_decision(decision)
+
         yield self._done_event(
             request_id,
             final_event.get("answer", ""),
             meter,
             final_event.get("ack", ack_text),
             final_event.get("conversation_topic"),
+            self._handoff_status_from_decision(decision),
         )
