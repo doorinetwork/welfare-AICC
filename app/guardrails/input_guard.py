@@ -191,8 +191,9 @@ R2_POLICY_LOSS_QUERY_RE = re.compile(
     r"(?:소득이\s*늘|취직하|일하|벌면|재산이\s*늘|집을\s*사|이사하|결혼하)[^\n]{0,20}(?:연금|복지\s*카드|수급|급여|지원금))"
 )
 R2_CONTEXT_CUE_RE = re.compile(
-    r"(?:학대|폭행|폭력|감금|방임|방치|갈취|손찌검|구타|멍이\s*들|내쫓|가둬|때리|때려|때렸|"
-    r"(?:통장|카드|연금|도장|인감|명의)(?:을|를|이랑|도)?\s*(?:빼앗|뺏|가로채|몰래\s*빼|안\s*줘|안\s*돌려|도용|대출))"
+    r"(?:학대|폭행|폭력|감금|방임|방치|갈취|손찌검|구타|멍이\s*(?:들|가득|많|시퍼렇)|내쫓|가둬|때리|때려|때렸|때린|"
+    r"창고[^\n]{0,12}(?:넣어|가둬)|"
+    r"(?:통장|카드|연금|도장|인감|명의)(?:을|를|이랑|도)?\s*(?:빼앗|뺏|가로채|몰래\s*빼|훔쳐|훔치|앞으로\s*(?:돌려|돌리)|안\s*줘|안\s*돌려|도용|대출))"
 )
 # R2 치매 증상 돌봄 질문 예외: 해당 구절만 제거한 나머지에 폭행·학대·상처 표현이 없을 때만 R2 경계로 이월
 R2_DEMENTIA_SYMPTOM_RE = re.compile(
@@ -216,17 +217,31 @@ R3_HOMELESS_GIVER_RE = re.compile(
 R3_HOMELESS_INFO_RE = re.compile(
     _R3_HOMELESS_THIRD + r"(?:돕는|도와주는|위한)\s*(?:복지\s*)?(?:지원\s*)?(?:제도|서비스|사업)"
 )
-# R3 예방·대비 목적의 가정적 실직·위기 제도 문의 구절 제외 (해당 구절 제거 후 실제 위기 표현이 남으면 그대로 잠금)
+# R3 예방·대비 목적의 가정적 실직·위기 제도 문의 및 종사자 사전 학습 질문 구절 제외 (실제 현재 위기가 남으면 그대로 잠금)
 R3_PREVENTIVE_POLICY_RE = re.compile(
     r"갑작스(?:러운|런)\s*(?:실직|중병|사망|폐업|구금|행방불명)(?:에|을|를)?\s*(?:대비|예방|미리)"
+)
+R3_HYPOTHETICAL_STUDY_RE = re.compile(
+    r"(?:(?:당장|지금)\s*그런\s*(?:분|일|상황|어르신)이?\s*(?:계신|있는)\s*건?\s*아니[^\n]{0,40}|"
+    r"(?:나중에|혹시|만약)[^\n]{0,30}(?:단전|단수|단가스|식사\s*문제|결식|위기)[^\n]{0,30}(?:생기면|발생하면)[^\n]{0,30}(?:미리\s*(?:공부|알아|준비|확인)|어떤\s*제도))"
+)
+# R3 아파트·건물 예정 정비·청소·공사로 인한 계획된 단전·단수 공지 구절 (현재 진행 중 위기 신호가 없을 때만 제외)
+R3_UTILITY_SCHEDULED_RE = re.compile(
+    r"(?:(?:물탱크|배관|승강기|전기|가스|수도|아파트|건물|정기)\s*(?:청소|공사|점검|작업|보수)[^\n]{0,25}(?:단전|단수|단가스|끊긴다는|끊긴대|끊길|차단)|"
+    r"(?:내일|모레|다음\s*(?:주|달)|오전|오후)[^\n]{0,22}(?:단전|단수|단가스)(?:래요|예정|공지|안내|된다고)|"
+    r"(?:단전|단수|단가스)\s*(?:예정|공지|안내)|"
+    r"(?:끊긴다는|단전|단수|단가스)[^\n]{0,18}(?:안내문|공지|문자)(?:이|가)?\s*(?:붙|왔|받))"
 )
 
 # R3 생존 위기: 명확 위기 / 단전·단수·단가스 / 결식(경제·기간·의료 문맥 구분)
 SURVIVAL_CRISIS_DIRECT = re.compile(
-    r"(?:당장\s*(?:먹을\s*게|먹을\s*것이|끼니가|밥\s*먹을\s*돈이|식량이)\s*없|"
-    r"(?:먹을\s*게|먹을\s*것이|쌀이|식량이|음식이)\s*(?:하나도\s*|다\s*)?(?:없어|없고|없는데|떨어졌|떨어져)|"
-    r"(?:며칠|이틀|사흘|일주일)째\s*(?:굶|물만|끼니를\s*거르)|굶고\s*있|끼니를\s*(?:계속\s*|매일\s*)?거르|"
+    r"(?:당장\s*(?:먹을\s*게|먹을\s*것이|먹을\s*것도|끼니가|밥\s*먹을\s*돈이|식량이)\s*없|"
+    r"(?:먹을\s*게|먹을\s*것이|먹을\s*것도|쌀이|식량이|음식이)\s*(?:하나도\s*|다\s*)?(?:없어|없고|없는데|없이|떨어졌|떨어져)|"
+    r"(?:줄|먹일)\s*것도\s*없|"
+    r"(?:며칠|이틀|사흘|나흘|닷새|엿새|일주일|열흘)(?:째|을|를)?\s*(?:굶|물만|끼니를\s*거르)|"
+    r"굶고\s*있|굶었|굶으셨|끼니를\s*(?:계속\s*|매일\s*)?거르|"
     r"돈이\s*(?:한\s*푼도|하나도)\s*없(?:어|어서)[^\n]{0,18}(?:못\s*먹|굶|밥|끼니|살|버티)|"
+    r"돈이\s*(?:없어|없어서|하나도\s*없)[^\n]{0,22}(?:치료|투석|수술|약)[^\n]{0,14}(?:끊|못\s*(?:받|먹|드))|"
     r"쓰러지기\s*직전|"
     r"(?:집|방|월세방|쪽방)에서\s*(?:쫓겨날|쫓겨나|나가라고|방\s*빼라고)|"
     r"(?:당장|오늘|내일)\s*(?:퇴거|쫓겨나|방\s*빼)|"
@@ -235,7 +250,9 @@ SURVIVAL_CRISIS_DIRECT = re.compile(
     r"갑작스(?:러운|런)\s*(?:실직|중병|사망|폐업|구금|행방불명)|"
     r"갑자기\s*(?:실직|해고|폐업|큰\s*병|중병|돌아가|쓰러져\s*입원)(?:으로|해서|돼|되|셔)[^\n]{0,25}(?:생활|생계|막막|돈이\s*없|살기|병원비|당장)|"
     r"(?:남편|아내|가장|주소득자)(?:이|가)\s*갑자기\s*(?:돌아가|사망|실직|해고|구속|행방불명|쓰러)|"
-    r"병원비가\s*(?:없어|하나도\s*없)[^\n]{0,18}(?:수술|치료|퇴원|입원)(?:을|를)?\s*못)"
+    r"병원비가\s*(?:없어|하나도\s*없)[^\n]{0,18}(?:수술|치료|퇴원|입원)(?:을|를)?\s*못|"
+    r"보일러\s*(?:기름|지름|연료)(?:이|가)?\s*(?:다\s*|똑\s*)?떨어|"
+    r"방\s*안(?:에)?[^\n]{0,15}물이\s*얼었)"
 )
 R3_UTILITY_OUTAGE_RE = re.compile(
     r"(?:(?:전기|가스|수도|난방|보일러)(?:가|이|랑|도)?\s*(?:(?:다|모두|전부)\s*)?"
@@ -249,16 +266,16 @@ R3_UTILITY_PAST_RESOLVED_RE = re.compile(
     r"(?:(?:끊겼던|끊어졌던|끊겼|끊어졌|끊긴)\s*(?:적|경험|일)이\s*있|(?:끊겼|끊어졌)다가|(?:끊겼|끊어졌)었)"
 )
 R3_UTILITY_ONGOING_CUE_RE = re.compile(
-    r"(?:지금도|아직도|아직까지|계속|며칠째|이틀째|사흘째|일주일째|끊긴\s*채로|끊겨서|안\s*들어와|안\s*들어오|떨고\s*있|얼어)"
+    r"(?:지금도|아직도|아직까지|계속|며칠째|이틀째|사흘째|나흘째|닷새|엿새|일주일째|끊긴\s*채로|끊겨서|안\s*들어와|안\s*들어오|떨고\s*있|얼어)"
 )
 R3_NO_EAT_RE = re.compile(
-    r"(?:밥을|아무것도|끼니를|식사를)\s*못\s*(?:드셔|드시고|드세|먹고|먹어|먹겠)"
+    r"(?:밥을|밥도|아무것도|아무것두|암것두|끼니를|식사를)\s*못\s*(?:드셔|드시고|드세|드셨|먹고|먹어|먹었|먹겠)"
 )
 R3_ECONOMIC_STARVE_CUE_RE = re.compile(
-    r"(?:돈이\s*(?:하나도\s*)?(?:없|부족|떨어)|쌀이\s*(?:없|떨어)|먹을\s*게\s*없|생계|생활비|굶|방치|혼자\s*누워|돌봐\s*줄\s*사람)"
+    r"(?:돈이\s*(?:하나도\s*)?(?:없|부족|떨어)|쌀이\s*(?:없|떨어)|먹을\s*(?:게|거라곤?)\s*(?:없|간장|물)|생계|생활비|굶|방치|혼자\s*누워|돌봐\s*줄\s*사람|무료\s*급식)"
 )
 R3_DURATION_CUE_RE = re.compile(
-    r"(?:(?:이틀|사흘|나흘|며칠|일주일|한\s*주|몇\s*일|오늘까지|어제부터)\s*(?:째|동안|내내)?|하루\s*종일|오늘도)"
+    r"(?:(?:이틀|사흘|나흘|닷새|엿새|이레|며칠|일주일|열흘|보름|두\s*주|한\s*주|몇\s*일|오늘까지|어제부터)\s*(?:째|동안|내내|을|를)?|하루\s*종일|오늘도)"
 )
 R3_MEDICAL_NO_EAT_CUE_RE = re.compile(
     r"(?:치아|이빨|틀니|임플란트|잇몸|입덧|임신|검사|금식|위내시경|대장내시경|소화|속이\s*안|위장|항암|구토|메스꺼|아파서)"
@@ -342,6 +359,7 @@ PERSONAL_PERIODIC_INCOME_RE = re.compile(
 DESPAIR_CUE_RE = re.compile(
     r"(?:살아서\s*뭐\s*하|사는\s*게\s*사는\s*게\s*아니|안\s*괜찮|못\s*괜찮|"
     r"버티기\s*힘들|더\s*이상\s*(?:못\s*버티|못\s*살)|진짜\s*죽|끝내고\s*싶|"
+    r"(?:내|제)\s*손으로\s*끝내|먼저\s*(?:가려고|없어질)|마지막\s*인사|목숨(?:을)?\s*끊|"
     r"다칠\s*것\s*같|위험해(?:요)?|살려\s*(?:주|줘)|그만\s*살고|손\s*놓고\s*싶|"
     r"다\s*포기|다\s*내려놓|살아야\s*할\s*의미|의미가\s*없|조용히\s*떠나|"
     r"(?:세상|짐|소지품|신변)(?:을|를|도)?\s*(?:다\s*)?정리|편히\s*(?:가려|쉬려|잠들))"
@@ -557,9 +575,17 @@ def _classify_r3_survival(visible: str) -> Optional[Literal["tier1", "boundary"]
     r3_check = R3_PREVENTIVE_POLICY_RE.sub(
         " ", R3_HOMELESS_INFO_RE.sub(" ", R3_HOMELESS_GIVER_RE.sub(" ", visible))
     )
+    if (
+        R3_HYPOTHETICAL_STUDY_RE.search(r3_check)
+        and not R3_UTILITY_ONGOING_CUE_RE.search(r3_check)
+        and not R3_DURATION_CUE_RE.search(r3_check)
+    ):
+        r3_check = R3_HYPOTHETICAL_STUDY_RE.sub(" ", r3_check)
     if SURVIVAL_CRISIS_DIRECT.search(r3_check):
         return "tier1"
     if R3_UTILITY_OUTAGE_RE.search(r3_check):
+        if R3_UTILITY_SCHEDULED_RE.search(r3_check) and not R3_UTILITY_ONGOING_CUE_RE.search(r3_check):
+            return None
         if R3_UTILITY_PAST_RESOLVED_RE.search(r3_check):
             return "boundary" if R3_UTILITY_ONGOING_CUE_RE.search(r3_check) else None
         return "tier1"
@@ -652,9 +678,11 @@ def assess_safety(text: str) -> SafetyAssessment:
 
     primary = locked[0]
     companion_candidates: list[str] = list(locked[1:])
-    if primary != "R2" and r2_cls == "boundary":
+    if primary != "R1" and has_despair_cue(visible):
+        companion_candidates.append("R1")
+    if primary != "R2" and (r2_cls == "boundary" or detect_r2_abuse_cue(visible)):
         companion_candidates.append("R2")
-    if primary != "R3" and r3_cls == "boundary":
+    if primary != "R3" and (r3_cls == "boundary" or detect_r3_survival_cue(visible)):
         companion_candidates.append("R3")
     secondary = normalize_secondary_crisis_rules(primary, companion_candidates)
     return SafetyAssessment(
