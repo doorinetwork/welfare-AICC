@@ -17,6 +17,7 @@ from app.rag.discovery import choice_name
 from app.rag.queries import resolve_program
 from app.schemas.intent import INFO_INTENTS, IntentAnalysisResult, WelfareSlots
 from app.services.intent_service import P4_RECOVERABLE_ERRORS, IntentService, build_standalone_query
+from app.services.pipeline_router import build_p4_error_fallback_analysis
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -112,11 +113,10 @@ def make_intent_node(intent_service: IntentService):
                 **ctx_kwargs,
             )
         except P4_RECOVERABLE_ERRORS as exc:
-            if not t3_candidate and not p3_boundary_rule:
-                raise
+            err_type = type(exc).__name__
             logger.warning(
-                "p4_error_fallback request_id=%s t3_candidate=%s p3_boundary_rule=%s error=%s",
-                ctx.request_id, t3_candidate, p3_boundary_rule, type(exc).__name__,
+                "p4_error_fallback request_id=%s t3_candidate=%s p3_boundary_rule=%s was_safety_check=%s error=%s",
+                ctx.request_id, t3_candidate, p3_boundary_rule, was_safety_check, err_type,
             )
             record_payload(
                 "p4_error_fallback",
@@ -124,15 +124,21 @@ def make_intent_node(intent_service: IntentService):
                 t3_candidate=t3_candidate,
                 t3_candidate_rule=t3_candidate_rule,
                 p3_boundary_rule=p3_boundary_rule,
-                error=type(exc).__name__,
+                was_safety_check=was_safety_check,
+                error=err_type,
             )
-            analysis = IntentAnalysisResult(
-                cleaned_text=cleaned_text,
-                intent="ctrl.agent" if t3_candidate else "ask.explore",
-                sentiment="angry" if t3_candidate_rule == "R10" else "neutral",
-                analysis_source="safety_guard",
+            analysis = build_p4_error_fallback_analysis(
+                cleaned_text,
+                prev_slots=effective_prev,
+                t3_candidate=t3_candidate,
+                t3_candidate_rule=t3_candidate_rule,  # type: ignore[arg-type]
             )
-            return {"analysis": analysis, "p4_error": True, "context_resolution": "p4_error"}
+            return {
+                "analysis": analysis,
+                "p4_error": True,
+                "p4_error_type": err_type,
+                "context_resolution": "p4_error",
+            }
         if program and analysis.intent in INFO_INTENTS and analysis.crisis_flag == "none":
             analysis.slots = analysis.slots.model_copy(update={"service_name": program})
             analysis.pair_id = f"{analysis.intent}:{program}"

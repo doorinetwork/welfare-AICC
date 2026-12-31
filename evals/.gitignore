@@ -1,0 +1,8 @@
+# Generated PDF reports & guides (keep Markdown sources & Python scripts tracked)
+*.pdf
+
+# Private Hold-out Golden Test Datasets & Confidential Review Sheets
+data/*_test.jsonl
+
+# Temporary files
+temp/

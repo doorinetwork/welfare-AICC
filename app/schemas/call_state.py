@@ -110,6 +110,7 @@ class TurnTrace(BaseModel):
     request_id: str = ""
     safety_status: SafetyStatus = "safe"
     safety_reason: Optional[str] = None
+    secondary_crisis_rules: list[CrisisRule] = Field(default_factory=list)
     crisis_suspect_flag: bool = False
     escalation_tier: Optional[EscalationTier] = None
     escalation_rule: Optional[EscalationRule] = None
@@ -123,6 +124,8 @@ class TurnTrace(BaseModel):
     standalone_query: Optional[str] = None
     pending_intents: list[str] = Field(default_factory=list)
     analysis_source: Optional[str] = None
+    p4_error: bool = False
+    p4_error_type: Optional[str] = None
     slots_before: dict = Field(default_factory=dict)
     slots_after: dict = Field(default_factory=dict)
     slot_states: dict[str, SlotStatus] = Field(default_factory=dict)
@@ -147,6 +150,7 @@ class CallState(BaseModel):
     turn_id: int = 0
     tier1_locked: bool = False
     tier1_reason: Optional[str] = None
+    tier1_secondary_rules: list[CrisisRule] = Field(default_factory=list)
     pending_safety_check: bool = False
     pending_safety_rule: Optional[CrisisRule] = None
     safety_check_repeat_count: int = 0
@@ -158,6 +162,7 @@ class CallState(BaseModel):
     topic_misunderstand_count: int = 0
     same_topic_turns: int = 0
     stt_fail_count: int = 0
+    p4_error_count: int = 0
     last_topic_key: Optional[str] = None
     last_filler_id: Optional[str] = None
     tier2_repeat_counts: dict[str, int] = Field(default_factory=dict)
@@ -371,9 +376,18 @@ class CallState(BaseModel):
         told = ", ".join(self.already_told) if self.already_told else "없음"
         snippet = trigger_utterance.strip()[:80]
 
-        flag_suffix = f" · {suspect_tag or '[위기 의심]'}" if crisis_suspect_flag else ""
+        flag_suffix = (
+            f" · {suspect_tag or '[위기 의심]'}"
+            if crisis_suspect_flag
+            else (f" · {suspect_tag}" if suspect_tag else "")
+        )
+        companion_suffix = (
+            f" · 동반위기={'+'.join(self.tier1_secondary_rules)}"
+            if tier == "tier1" and self.tier1_secondary_rules
+            else ""
+        )
         lines = [
-            f"1. [통화 {self.call_id[:8]}] 등급={tier}({rule}){flag_suffix} · 턴={self.turn_id} · 통화자={caller} · 대상자={profile_text}",
+            f"1. [통화 {self.call_id[:8]}] 등급={tier}({rule}){companion_suffix}{flag_suffix} · 턴={self.turn_id} · 통화자={caller} · 대상자={profile_text}",
             f"2. 문의 및 유발 발화: {intent or '-'}/{topic} · 대기열={pending} · 발화=\"{snippet}\"",
             f"3. 이미 안내한 내용: {told}",
             f"4. 감정·상태·특이사항: 분노={self.anger_count} · 이해실패={self.misunderstand_count} · STT실패={self.stt_fail_count} · Tier1잠금={self.tier1_locked}",

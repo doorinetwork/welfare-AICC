@@ -4,6 +4,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, StringConstraints
 
+from app.schemas.agent import HandoffStatus
+
 
 class MessageRole(StrEnum):
     USER = 'USER'
@@ -41,3 +43,4 @@ class MessageListResponse(BaseModel):
 class MessageGenerationResponse(BaseModel):
     user_message: MessageResponse
     assistant_message: MessageResponse
+    handoff: HandoffStatus | None = None

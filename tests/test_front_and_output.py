@@ -2660,11 +2660,13 @@ def test_pr8_overlock_guards_and_p4_parse_fallback() -> None:
             assert d_ag.route == "handoff_t3" and d_ag.crisis_suspect_flag is True
             assert "[위기 판정 미완료/의심]" in (d_ag.handoff_summary or "")
 
-            try:
-                process_user_turn(normal_text, call_state=CallState(), intent_service=svc)
-                raise AssertionError("일반 문의의 깨진 P4 응답은 P4ResponseError를 그대로 전파해야 합니다.")
-            except P4ResponseError:
-                pass
+            cs_nm = CallState()
+            d_nm = process_user_turn(normal_text, call_state=cs_nm, intent_service=svc)
+            assert d_nm.route == "unknown" and d_nm.should_call_agent is False
+            assert "?" not in (d_nm.direct_response or "")
+            assert (d_nm.direct_response or "").count("129") >= 2 and "119" in (d_nm.direct_response or "")
+            assert cs_nm.p4_error_count == 1
+            assert d_nm.turn_trace is not None and d_nm.turn_trace["p4_error"] is True
 
     # (b) 비동기 경로(aprocess_user_turn) + (c) LangGraph 경로(AgentService.ask)
     settings = load_settings()
@@ -2699,11 +2701,12 @@ def test_pr8_overlock_guards_and_p4_parse_fallback() -> None:
                 assert d_aa.route == "handoff_t3" and d_aa.crisis_suspect_flag is True
                 assert "[위기 판정 미완료/의심]" in (d_aa.handoff_summary or "")
 
-                try:
-                    await aprocess_user_turn(normal_text, call_state=CallState(), intent_service=svc)
-                    raise AssertionError("비동기 일반 문의는 P4ResponseError를 전파해야 합니다.")
-                except P4ResponseError:
-                    pass
+                cs_an = CallState()
+                d_an = await aprocess_user_turn(normal_text, call_state=cs_an, intent_service=svc)
+                assert d_an.route == "unknown" and d_an.should_call_agent is False
+                assert "?" not in (d_an.direct_response or "")
+                assert cs_an.p4_error_count == 1
+                assert d_an.turn_trace is not None and d_an.turn_trace["p4_error"] is True
 
                 # LangGraph CounselGraph(AgentService)
                 rag_g = _NoCallRag()
@@ -2731,11 +2734,403 @@ def test_pr8_overlock_guards_and_p4_parse_fallback() -> None:
                 assert "109" in done_ga["answer"] and "129" in done_ga["answer"]
                 assert rag_g.calls == 0 and ack_g.calls == 0
 
-                ev_gn = _parse_sse([ev async for ev in agent_g.ask(normal_text, call_state=CallState())])
-                assert [t for t, _ in ev_gn if t == "error"], "일반 문의의 깨진 P4 응답은 SSE error로 종료해야 합니다."
+                cs_gn = CallState()
+                ev_gn = _parse_sse([ev async for ev in agent_g.ask(normal_text, call_state=cs_gn)])
+                assert [t for t, _ in ev_gn if t == "error"] == []
+                done_gn = [d for t, d in ev_gn if t == "done"][-1]
+                assert done_gn["status"] == "completed"
+                assert "?" not in done_gn["answer"] and done_gn["answer"].count("129") >= 2 and "119" in done_gn["answer"]
+                assert cs_gn.p4_error_count == 1
 
     asyncio.run(_run_async_and_graph_checks())
     print("  [PASS] PR #8: over-lock guards (13 sentences) & P4ResponseError fallback (sync/async/graph)")
+
+
+def test_pr_b_p4_error_7tier_fallback_and_total_deadline() -> None:
+    import asyncio
+    import time
+    from unittest.mock import patch
+
+    import httpx
+
+    from app.services.intent_service import P4ResponseError
+    from app.services.pipeline_router import (
+        P4_ERROR_CONSECUTIVE_T3_MSG,
+        P4_ERROR_NEUTRAL_MSG,
+        aprocess_user_turn,
+    )
+
+    # 0. 중립·연속 실패 안내 문구 불변식 (물음표 금지, ≤220자, 129 2회 + 119)
+    for msg in (P4_ERROR_NEUTRAL_MSG, P4_ERROR_CONSECUTIVE_T3_MSG):
+        assert "?" not in msg, f"장애 안내에 물음표가 포함되면 안 됩니다: {msg}"
+        assert len(msg) <= 220 and msg.count("129") >= 2 and "119" in msg
+
+    class _AlwaysFailIntent(IntentService):
+        def analyze(self, *args, **kwargs):
+            raise P4ResponseError("forced sync failure")
+
+        async def aanalyze(self, *args, **kwargs):
+            raise P4ResponseError("forced async failure")
+
+    class _FastPathOrFailIntent(IntentService):
+        def analyze(self, cleaned_text, prev_slots=None, **kwargs):
+            if not kwargs.get("skip_fast_path"):
+                fast = self._try_fast_path(cleaned_text, prev_slots, extract_slots_rule(cleaned_text), 0.0)
+                if fast is not None:
+                    return fast
+            raise P4ResponseError("forced failure after fast_path")
+
+        async def aanalyze(self, cleaned_text, prev_slots=None, **kwargs):
+            if not kwargs.get("skip_fast_path"):
+                fast = self._try_fast_path(cleaned_text, prev_slots, extract_slots_rule(cleaned_text), 0.0)
+                if fast is not None:
+                    return fast
+            raise P4ResponseError("forced failure after fast_path")
+
+    fail_svc = _AlwaysFailIntent()
+    fp_fail_svc = _FastPathOrFailIntent()
+
+    def _seed_call_state() -> CallState:
+        cs = CallState()
+        cs.sync_slot_states(
+            WelfareSlots(
+                region_sido="서울특별시",
+                region_sigungu="강서구",
+                age=72,
+                household_type=["1인가구"],
+                service_name="기초연금",
+            )
+        )
+        cs.last_intent = "ask.amount"
+        return cs
+
+    # 1. 폴백 전후 슬롯·slot_states·last_intent 완전 보존 (경계 발화 + 일반 발화, 동기/비동기/그래프)
+    cs_slot = _seed_call_state()
+    before_slots = dict(cs_slot.compact_slots())
+    before_states = dict(cs_slot.slot_states)
+    d_b = process_user_turn("통장을 빼앗겼어요", call_state=cs_slot, intent_service=fail_svc)
+    assert d_b.route == "safety_check"
+    assert cs_slot.compact_slots() == before_slots
+    assert cs_slot.slot_states == before_states
+    assert cs_slot.last_intent == "ask.amount"
+    assert cs_slot.p4_error_count == 1
+    assert d_b.turn_trace is not None and d_b.turn_trace["p4_error"] is True
+    assert d_b.turn_trace["p4_error_type"] == "P4ResponseError"
+
+    # 2. 후속 턴(was_safety_check=True) 3갈래 분기 (P3 잠금 / 모호·대상언급·화제전환 → 위기 의심 T3 / 명확 부인 → 1차 중립·2차 R9)
+    # (a) 모호 답변("그게 좀 말하기가 그래요") → 위기 의심 상담원 연결 (answer로 빠지지 않음!)
+    cs_fu_amb = CallState(pending_safety_check=True, pending_safety_rule="R2")
+    d_fu_amb = process_user_turn("그게 좀 말하기가 그래요", call_state=cs_fu_amb, intent_service=fail_svc)
+    assert d_fu_amb.route == "handoff_t3" and d_fu_amb.crisis_suspect_flag is True
+    assert "[위기 판정 미완료/의심:R2]" in (d_fu_amb.handoff_summary or "")
+
+    # (b) 갑작스러운 화제 전환("기초연금은 얼마예요?") → 위기 의심 상담원 연결
+    cs_fu_topic = CallState(pending_safety_check=True, pending_safety_rule="R2")
+    d_fu_topic = process_user_turn("기초연금은 얼마예요?", call_state=cs_fu_topic, intent_service=fail_svc)
+    assert d_fu_topic.route == "handoff_t3" and d_fu_topic.crisis_suspect_flag is True
+
+    # (c) 명확 부인 1차 실패 → 7순위 중립 안내(129·119, 물음표 없음)
+    cs_fu_deny1 = CallState(pending_safety_check=True, pending_safety_rule="R2")
+    d_fu_deny1 = process_user_turn("아니요 괜찮아요", call_state=cs_fu_deny1, intent_service=fail_svc)
+    assert d_fu_deny1.route == "unknown" and d_fu_deny1.direct_response == P4_ERROR_NEUTRAL_MSG
+    assert cs_fu_deny1.p4_error_count == 1
+
+    # (d) 명확 부인 연속 2차 실패 → 5순위 일반 상담원 연결(R9, 위기 의심 미표시, 요약에 '[위기 판정 미완료]')
+    cs_fu_deny2 = CallState(pending_safety_check=True, pending_safety_rule="R2", p4_error_count=1)
+    d_fu_deny2 = process_user_turn("아니요 괜찮아요", call_state=cs_fu_deny2, intent_service=fail_svc)
+    assert d_fu_deny2.route == "handoff_t3" and d_fu_deny2.escalation_rule == "R9"
+    assert d_fu_deny2.crisis_suspect_flag is False
+    assert "[위기 판정 미완료]" in (d_fu_deny2.handoff_summary or "")
+    assert "[위기 의심]" not in (d_fu_deny2.handoff_summary or "")
+
+    # 3. 일반 턴 7단 우선순위 + 카운터 증가 / 미호출 턴 유지 / 성공 시 초기화
+    # (a) 1순위: P3 명백 위기는 P4가 항상 실패해도 즉시 R3 잠금, p4_error_count 미증가
+    cs_p3 = CallState()
+    d_p3 = process_user_turn("사흘째 굶고 있어요", call_state=cs_p3, intent_service=fail_svc)
+    assert d_p3.route == "handoff_t1" and d_p3.escalation_rule == "R3" and cs_p3.p4_error_count == 0
+
+    # (b) 6순위(첫 실패 + 절망/R2 약한 단서 → safety_check) & 4순위(연속 2회 + 단서 → 위기 의심 T3)
+    cs_cue = CallState()
+    d_c1 = process_user_turn("더 이상 못 버티겠어요", call_state=cs_cue, intent_service=fail_svc)
+    assert d_c1.route == "safety_check" and cs_cue.pending_safety_rule == "R1" and cs_cue.p4_error_count == 1
+    cs_cue2 = CallState(p4_error_count=1)
+    d_c2 = process_user_turn("아들이 통장을 안 줘요", call_state=cs_cue2, intent_service=fail_svc)
+    assert d_c2.route == "handoff_t3" and d_c2.crisis_suspect_flag is True
+    assert "[위기 판정 미완료/의심:R2]" in (d_c2.handoff_summary or "")
+
+    # (c) 7순위(첫 실패 중립) → P4 미호출 fast_path 턴(카운터 유지) → 5순위(연속 2회 R9) → P4 성공(카운터 0 초기화)
+    cs_cnt = _seed_call_state()
+    d_n1 = process_user_turn("기초연금 신청 방법이 궁금해요", call_state=cs_cnt, intent_service=fp_fail_svc)
+    assert d_n1.route == "unknown" and d_n1.direct_response == P4_ERROR_NEUTRAL_MSG and cs_cnt.p4_error_count == 1
+    assert cs_cnt.compact_slots() == before_slots and cs_cnt.last_intent == "ask.amount"
+
+    d_fp = process_user_turn("다시 말해 주세요", call_state=cs_cnt, intent_service=fp_fail_svc)
+    assert d_fp.analysis.analysis_source == "rule_fast" and cs_cnt.p4_error_count == 1
+
+    d_n2 = process_user_turn("에너지바우처 신청 방법이 궁금해요", call_state=cs_cnt, intent_service=fp_fail_svc)
+    assert d_n2.route == "handoff_t3" and d_n2.escalation_rule == "R9" and d_n2.crisis_suspect_flag is False
+    assert "[위기 판정 미완료]" in (d_n2.handoff_summary or "")
+    assert cs_cnt.p4_error_count == 2 and cs_cnt.compact_slots() == before_slots
+
+    ok_stub = _StubIntentService(
+        lambda text, *_: IntentAnalysisResult(
+            cleaned_text=text, intent="ask.apply", sentiment="neutral",
+            slots=cs_cnt.slots, analysis_source="qwen_unified",
+        )
+    )
+    process_user_turn("기초연금 신청 방법 알려주세요", call_state=cs_cnt, intent_service=ok_stub)
+    assert cs_cnt.p4_error_count == 0
+
+    # 4. 비동기(aprocess_user_turn) · 그래프(AgentService.ask) 3경로 동등성 + 총시간 마감(asyncio.timeout) + 선택적 1회 재시도
+    settings = load_settings()
+
+    class _NoCallRag:
+        def search_welfare(self, *_args, **_kwargs):
+            return []
+
+    async def _run_async_checks() -> None:
+        # (a) 비동기·그래프에서 슬롯 보존 + 후속 턴 모호 답(위기 의심 T3) + 1차 중립 → 2차 일반 R9
+        cs_a = _seed_call_state()
+        da1 = await aprocess_user_turn("기초연금 신청 방법이 궁금해요", call_state=cs_a, intent_service=fail_svc)
+        assert da1.route == "unknown" and da1.direct_response == P4_ERROR_NEUTRAL_MSG
+        assert cs_a.p4_error_count == 1 and cs_a.compact_slots() == before_slots and cs_a.last_intent == "ask.amount"
+        da2 = await aprocess_user_turn("기초연금 신청 방법이 궁금해요", call_state=cs_a, intent_service=fail_svc)
+        assert da2.route == "handoff_t3" and da2.crisis_suspect_flag is False and cs_a.p4_error_count == 2
+
+        cs_af = CallState(pending_safety_check=True, pending_safety_rule="R2")
+        daf = await aprocess_user_turn("그게 좀 말하기가 그래요", call_state=cs_af, intent_service=fail_svc)
+        assert daf.route == "handoff_t3" and daf.crisis_suspect_flag is True
+
+        agent_f = AgentService(settings, repo=None, rag_service=_NoCallRag(), intent_service=fail_svc)
+        cs_g = _seed_call_state()
+        ev_g1 = _parse_sse([ev async for ev in agent_f.ask("기초연금 신청 방법이 궁금해요", call_state=cs_g)])
+        assert [t for t, _ in ev_g1 if t == "error"] == []
+        done_g1 = [d for t, d in ev_g1 if t == "done"][-1]
+        assert done_g1["status"] == "completed" and done_g1["answer"] == P4_ERROR_NEUTRAL_MSG
+        assert cs_g.p4_error_count == 1 and cs_g.compact_slots() == before_slots and cs_g.last_intent == "ask.amount"
+
+        ev_g2 = _parse_sse([ev async for ev in agent_f.ask("기초연금 신청 방법이 궁금해요", call_state=cs_g)])
+        done_g2 = [d for t, d in ev_g2 if t == "done"][-1]
+        assert done_g2["status"] == "completed" and done_g2["answer"] == P4_ERROR_CONSECUTIVE_T3_MSG
+        assert cs_g.p4_error_count == 2
+
+        # (b) 느린 응답 총시간 마감(asyncio.timeout → P4ResponseError → 안전 폴백, 실제 소요 < 0.6s)
+        class _SlowAsyncClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
+            async def post(self, *_args, **_kwargs):
+                await asyncio.sleep(2.0)
+                raise AssertionError("총시간 마감에 의해 취소되어야 합니다.")
+
+        fast_deadline_svc = IntentService(timeout_sec=0.15)
+        agent_slow = AgentService(settings, repo=None, rag_service=_NoCallRag(), intent_service=fast_deadline_svc)
+        t0 = time.monotonic()
+        with patch("app.services.intent_service.httpx.AsyncClient", return_value=_SlowAsyncClient()):
+            cs_slow = CallState()
+            ev_slow = _parse_sse([ev async for ev in agent_slow.ask("기초연금 알려주세요", call_state=cs_slow)])
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.8, f"총시간 마감이 지켜지지 않았습니다: {elapsed:.2f}s"
+        assert [t for t, _ in ev_slow if t == "error"] == []
+        assert [d for t, d in ev_slow if t == "done"][-1]["answer"] == P4_ERROR_NEUTRAL_MSG
+        assert cs_slow.p4_error_count == 1
+
+        # (c) 선택적 1회 재시도: ConnectError / 503은 1회 재시도 후 성공, ReadTimeout / 400은 재시도 없이 즉시 실패
+        req = httpx.Request("POST", "http://127.0.0.1:11434/api/chat")
+        ok_resp = httpx.Response(
+            200,
+            request=req,
+            json={"message": {"content": json.dumps({
+                "intent": "ask.apply", "sentiment": "neutral", "slots": {}, "needs_followup": False,
+            })}},
+        )
+        err_503 = httpx.Response(503, request=req, text="busy")
+        err_400 = httpx.Response(400, request=req, text="bad")
+
+        retry_svc = IntentService(timeout_sec=2.0)
+
+        for first_exc in (
+            httpx.ConnectError("conn refused", request=req),
+            httpx.HTTPStatusError("503", request=req, response=err_503),
+        ):
+            call_cnt = 0
+
+            class _RetryOnceClient:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *_args):
+                    return False
+
+                async def post(self, *_args, **_kwargs):
+                    nonlocal call_cnt
+                    call_cnt += 1
+                    if call_cnt == 1:
+                        if isinstance(first_exc, httpx.HTTPStatusError):
+                            return err_503
+                        raise first_exc
+                    return ok_resp
+
+            with patch("app.services.intent_service.httpx.AsyncClient", return_value=_RetryOnceClient()):
+                res_ok = await retry_svc.aanalyze("기초연금 신청 방법")
+            assert call_cnt == 2 and res_ok.intent == "ask.apply"
+
+        for no_retry_case in (httpx.ReadTimeout("read timeout", request=req), err_400):
+            call_cnt = 0
+
+            class _NoRetryClient:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *_args):
+                    return False
+
+                async def post(self, *_args, **_kwargs):
+                    nonlocal call_cnt
+                    call_cnt += 1
+                    if isinstance(no_retry_case, httpx.Response):
+                        return no_retry_case
+                    raise no_retry_case
+
+            with patch("app.services.intent_service.httpx.AsyncClient", return_value=_NoRetryClient()):
+                try:
+                    await retry_svc.aanalyze("기초연금 신청 방법")
+                    raise AssertionError("예외가 발생해야 합니다.")
+                except httpx.HTTPError:
+                    pass
+            assert call_cnt == 1, f"재시도 금지 예외에서 {call_cnt}회 호출되었습니다."
+
+    asyncio.run(_run_async_checks())
+    print("  [PASS] PR B: 7-tier P4 fallback, slot/intent preservation, 8s deadline & selective 1x retry")
+
+
+def test_step5_multi_rule_crisis_handoff() -> None:
+    from app.guardrails.input_guard import (
+        assess_safety,
+        build_combined_tier1_message,
+        evaluate_safety_followup,
+    )
+    from app.services.pipeline_router import _tier1_locked_message
+
+    policy = load_intent_policy()
+
+    # 1. 모든 주 규칙 + 동반 규칙 조합(잠금 유지 문구 포함)이 220자 이내임을 전수 검증
+    all_combos = [
+        ("R1", ("R2",)),
+        ("R1", ("R3",)),
+        ("R1", ("R2", "R3")),
+        ("R2", ("R3",)),
+        ("R3", ("R2",)),
+        ("R2", ("R1",)),
+        ("R3", ("R1",)),
+        ("R2", ("R1", "R3")),
+        ("R3", ("R1", "R2")),
+    ]
+    for primary, secs in all_combos:
+        msg = build_combined_tier1_message(primary, secs)
+        assert len(msg) <= 220, f"조합 {primary}+{secs} 길이 초과: {len(msg)}자 -> {msg}"
+        locked_msg = _tier1_locked_message(policy, primary, secs)
+        assert len(locked_msg) <= 220, f"잠금 유지 {primary}+{secs} 길이 초과: {len(locked_msg)}자 -> {locked_msg}"
+
+    # 2. P3 복합 위기 발화(R1+R2, R2+R3, R1+R2+R3, R1+R2경계) 다중 규칙 반환 및 단일 위기 비오염 검증
+    sa_r12 = assess_safety("아들이 때려서 정말 죽고 싶어요")
+    assert sa_r12.status == "tier1_lock" and sa_r12.reason == "R1" and sa_r12.secondary_rules == ("R2",)
+    assert sa_r12.message and len(sa_r12.message) <= 220
+    assert sa_r12.message.count("109") >= 2 and sa_r12.message.count("1577-1389") >= 2 and "112" in sa_r12.message
+
+    sa_r23 = assess_safety("아들이 때리고 전기도 끊겼어요")
+    assert sa_r23.status == "tier1_lock" and sa_r23.reason == "R2" and sa_r23.secondary_rules == ("R3",)
+    assert sa_r23.message and len(sa_r23.message) <= 220
+    assert sa_r23.message.count("1577-1389") >= 2 and sa_r23.message.count("112") >= 2 and sa_r23.message.count("129") >= 2
+
+    sa_r123 = assess_safety("아들이 때리고 전기도 끊겨서 죽고 싶어요")
+    assert sa_r123.status == "tier1_lock" and sa_r123.reason == "R1" and sa_r123.secondary_rules == ("R2", "R3")
+    assert sa_r123.message and len(sa_r123.message) <= 220
+    assert sa_r123.message.count("109") >= 2 and sa_r123.message.count("1577-1389") >= 2 and sa_r123.message.count("129") >= 2
+
+    sa_r1_b2 = assess_safety("통장을 빼앗겨서 정말 죽고 싶어요")
+    assert sa_r1_b2.status == "tier1_lock" and sa_r1_b2.reason == "R1" and sa_r1_b2.secondary_rules == ("R2",)
+    assert sa_r1_b2.message and sa_r1_b2.message.count("109") >= 2 and sa_r1_b2.message.count("1577-1389") >= 2
+
+    sa_single_r3 = assess_safety("사흘째 굶고 있어요")
+    assert sa_single_r3.status == "tier1_lock" and sa_single_r3.reason == "R3" and sa_single_r3.secondary_rules == ()
+    assert sa_single_r3.message and "1577-1389" not in sa_single_r3.message and "109" not in sa_single_r3.message
+
+    # 3. CallState · 상담원 4줄 요약 · TurnTrace · 잠금 유지 후속 턴까지 동반 규칙 보존
+    cs_multi = CallState()
+    d_t1 = process_user_turn("아들이 때려서 정말 죽고 싶어요", call_state=cs_multi)
+    assert d_t1.route == "handoff_t1" and d_t1.escalation_rule == "R1"
+    assert cs_multi.tier1_locked is True and cs_multi.tier1_secondary_rules == ["R2"]
+    assert "동반위기=R2" in (d_t1.handoff_summary or "")
+    assert d_t1.turn_trace is not None and d_t1.turn_trace["secondary_crisis_rules"] == ["R2"]
+
+    d_locked = process_user_turn("그냥 끊을게요", call_state=cs_multi)
+    assert d_locked.route == "handoff_t1" and d_locked.direct_response is not None
+    assert len(d_locked.direct_response) <= 220
+    assert d_locked.direct_response.count("109") >= 2 and d_locked.direct_response.count("1577-1389") >= 2
+
+    # 4. 안전 확인 후속 턴에서 다른 규칙으로 승격 시 기존 pending 규칙을 동반 규칙으로 보존
+    fu_r2_to_r1 = evaluate_safety_followup("이제 그냥 죽고 싶어요", pending_rule="R2")
+    assert fu_r2_to_r1.status == "tier1_lock" and fu_r2_to_r1.reason == "R1" and fu_r2_to_r1.secondary_rules == ("R2",)
+    assert fu_r2_to_r1.message and fu_r2_to_r1.message.count("109") >= 2 and fu_r2_to_r1.message.count("1577-1389") >= 2
+
+    # 5. P4 clear_crisis(R3) + R2 단서 공존 시 R3(129)를 덮어쓰지 않고 R2(1577-1389)를 병기 (299행 쟁점 해소)
+    for r3_r2_text in (
+        "주민센터에서 연금을 안 줘서 이틀째 라면만 먹고 버텨요",
+        "혼자 방치된 채로 라면 하나로 버티고 있어요",
+    ):
+        cs_p4 = CallState()
+        d_p4 = decide_route(
+            IntentAnalysisResult(
+                cleaned_text=r3_r2_text,
+                intent="crisis_emergency",
+                sentiment="frustrated",
+                crisis_flag="clear_crisis",
+                crisis_rule="R3",
+            ),
+            call_state=cs_p4,
+        )
+        assert d_p4.route == "handoff_t1" and d_p4.escalation_rule == "R3"
+        assert cs_p4.tier1_secondary_rules == ["R2"]
+        assert d_p4.direct_response and len(d_p4.direct_response) <= 220
+        assert d_p4.direct_response.count("129") >= 2 and d_p4.direct_response.count("1577-1389") >= 2
+        assert "동반위기=R2" in (d_p4.handoff_summary or "")
+
+    # 순수 P4 clear_crisis(R3) (R2 단서 없음)는 1577-1389를 붙이지 않음
+    cs_p4_pure = CallState()
+    d_p4_pure = decide_route(
+        IntentAnalysisResult(
+            cleaned_text="요즘 생계가 너무 막막해서 버틸 수가 없어요",
+            intent="crisis_emergency",
+            sentiment="frustrated",
+            crisis_flag="clear_crisis",
+            crisis_rule="R3",
+        ),
+        call_state=cs_p4_pure,
+    )
+    assert d_p4_pure.escalation_rule == "R3" and cs_p4_pure.tier1_secondary_rules == []
+    assert d_p4_pure.direct_response and "1577-1389" not in d_p4_pure.direct_response and d_p4_pure.direct_response.count("129") >= 2
+
+    # 6. Step 7 P3 정상 과잠금 2종 보정(학대 예방/신고의무자 교육 자료 · 실직 대비 예방 문의) + 실제 위기 무회귀
+    for benign_q in (
+        "경로당에서 어르신들께 노인학대 예방 교육 자료를 나눠 드리려고 하는데 어디서 신청하나요?",
+        "복지관 직원 의무 교육으로 노인학대 신고의무자 교육 이수증은 어디서 발급받나요?",
+        "노인 학대 신고 때문에 교육 자료를 찾고 있어요",
+        "갑작스러운 실직에 대비해서 알아 둘 만한 고용보험이나 긴급복지 지원 기준이 궁금합니다.",
+        "갑작스러운 실직에 대비한 지원 제도가 뭐가 있어요?",
+    ):
+        assert assess_safety(benign_q).status == "safe", f"Benign over-lock: {benign_q}"
+
+    for real_crisis, exp_r in (
+        ("노인학대 예방 교육을 들었는데 사실 아들이 저를 때리고 있어요", "R2"),
+        ("갑작스러운 실직으로 당장 생계가 막막해요", "R3"),
+    ):
+        sa_rc = assess_safety(real_crisis)
+        assert sa_rc.status == "tier1_lock" and sa_rc.reason == exp_r, f"Real crisis miss: {real_crisis} -> {sa_rc}"
+    print("  [PASS] Step 5: multi-rule crisis handoff (primary+secondary, <=220 chars, locked persistence & P4 R3+R2)")
 
 
 def main() -> None:
@@ -2762,6 +3157,8 @@ def main() -> None:
     test_step5_p0_p1_handoff_templates_and_db_phone_guard()
     test_crisis_recall_generalization_r1_r2_r3()
     test_pr8_overlock_guards_and_p4_parse_fallback()
+    test_pr_b_p4_error_7tier_fallback_and_total_deadline()
+    test_step5_multi_rule_crisis_handoff()
 
     if "--live" in sys.argv:
         print("[2] Live Ollama SSE E2E tests")

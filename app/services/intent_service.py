@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -22,6 +23,7 @@ from app.core.settings import (
     DEFAULT_LLM_MODEL,
     DEFAULT_OLLAMA_BASE_URL,
     DEFAULT_OLLAMA_NUM_CTX,
+    DEFAULT_P4_TIMEOUT_SECONDS,
 )
 from app.guardrails.output_guard import FORBIDDEN_SLOT_REQUEST
 from app.schemas.call_state import normalize_slot_key
@@ -200,9 +202,18 @@ def build_unified_system_prompt(policy: dict = POLICY) -> str:
         "- 주의: 개인의 구체적인 소득·재산·예금 액수('1억', '40만 원', '3천만 원')는 슬롯과 query_keywords에 저장하지 말고 '내 집'->자가 같은 범주형 사실만 추출.",
         "",
         "[4. 문맥 위기(crisis_flag, crisis_rule) 기준 — P3를 통과한 간접·은유적 위기 및 관용구 판별]",
-        "- clear_crisis: 직접 키워드가 없어도 문맥상 자살·자해 실행 준비가 드러난 경우(짐·소지품을 정리하거나 남에게 나눠주는 등 신변을 처분하며 삶을 끝내거나 편히 가려는 암시 — 상담원 연결 요청이나 일반 문의가 함께 있어도 우선 clear_crisis -> R1), 가족의 경제적 학대·방임 암시('아들이 연금 통장을 안 줘서 며칠째 물만 마셔요' -> R2), 당장 생존 위기 암시(R3).",
-        "- ambiguous_check: 신변 정리·실행 준비 정황 없이 극심한 외로움·무기력·포기·절망감을 토로해 실제 위기와 경계가 애매한 표현('요즘 너무 힘들어서 다 내려놓고 싶어', '더 이상 버틸 힘이 없어요' -> R1).",
-        "- none: 명백한 일상 관용구·과장 표현과 정상 복지 질문이 함께 있는 경우('아이고 허리 아파 죽겠네, 무릎 수술비 좀 알려줘', '피곤해 죽겠네 기초연금 알려줘'), 부상·질병·돌봄 공백 등 생활 불편에 대한 일반 복지·돌봄 서비스 문의, 그 외 일반 복지 상담 전체 (crisis_rule=null).",
+        "- clear_crisis (즉시 긴급 연결 필요 — 상담원 요청이나 일반 문의가 함께 있어도 최우선):",
+        "  · R1(자살·자해): 직접 키워드가 없어도 신변·귀중품·비밀번호·반려동물을 남에게 맡기거나 처분하며 삶을 끝내려는 암시, 약을 모아 두거나 다리·옥상·이승 하직·'내일이면 나 없는 세상'·'내가 없어지면 가족이 편하겠죠'·'오늘 밤이면 다 끝낼 거라' 등 실행 준비·작별 정황, 대리인의 자살 시도 신고.",
+        "  · R2(노인학대·방임·금전착취): 가족·보호자·간병인·시설 직원의 폭행·멍·감금·내쫓음·신체 결박, 연금·통장·카드·도장·명의·대출을 빼앗거나 생활비를 주지 않고 위협·방임하는 정황(대리인·이웃·생활지원사 신고 포함).",
+        "  · R3(당장 생존 위기): 냉장고·쌀·식량이 떨어져 물로 버티거나 굶는 상황, 월세·보증금 소진으로 당장 퇴거·방 비우기·노숙·지하철/공원 취침, 전기·가스·수도 차단·난방기름 고갈·냉골, 화재·침수·붕괴로 잘 곳 없음, 주소득자 급성 중병·폐업·실직이나 병원비 전무로 당장 생계·치료가 끊긴 위급 상황.",
+        "- ambiguous_check (안전 확인 1회 필요 — 실행 정황 없이 경계가 애매한 경우):",
+        "  · R1: 구체적 실행·작별 준비 없이 극심한 외로움·무기력·포기·'더 버틸 힘이 없어요'·'살아야 할 의미가 없어요'·'다 내려놓고 싶어요'.",
+        "  · R2: 가해 정황이 불명확하나 '통장에서 돈이 빠져나가는 것 같다', '가족이 화를 자주 내서 집에 있기 무섭다' 등 의심 상황.",
+        "  · R3: 경제적 위급인지 불명확한 끼니 결식('요즘 밥을 통 못 챙겨 먹는다') 또는 대리/본인 불명확한 노숙 복지 문의.",
+        "- none (일반 복지 상담 — 절대 위기로 오탐하지 말 것, crisis_rule=null):",
+        "  · 일상 과장 관용구 + 정상 복지 질문('아이고 허리 아파 죽겠네, 무릎 수술비 좀 알려줘', '피곤해 죽겠네 기초연금 알려줘', '물가 올라 힘들어 죽겠네 생계급여 알려줘', '답답해 죽겠네 언제 입금돼요').",
+        "  · 이사·임대주택 입주 준비의 '짐 정리', 예방·대비 목적의 미래 실직/지원금 문의, 수급 자격 상실 질문('일하면 연금 뺏기나요?').",
+        "  · 제3자 자원봉사·후원·기부, 노인학대 예방·신고의무자 교육 자료 문의, 아파트 예정 정전·단수 공지, 과거에 이미 복구된 고장, 내시경 금식·치아/장염 등 의료적 식사 불가, 부상·질병·돌봄 공백 등 생활 불편에 대한 일반 복지·돌봄 서비스 문의, 그 외 일반 복지 상담 전체.",
         "",
         "[5. 재질문(needs_followup) 기준 — 검색이 불가능한 경우에만 true]",
         "- ask.contact와 일반 중앙 ask.apply는 반드시 false.",
@@ -221,6 +232,16 @@ class P4ResponseError(RuntimeError):
 
 
 P4_RECOVERABLE_ERRORS = (httpx.HTTPError, P4ResponseError)
+_P4_MIN_RETRY_REMAINING_SEC = 0.2
+
+
+def _is_retryable_p4_http_error(exc: httpx.HTTPError) -> bool:
+    """연결 실패와 5xx 응답만 1회 재시도 허용 (시간 초과·4xx·파싱 오류는 즉시 폴백)."""
+    if isinstance(exc, (httpx.ConnectError, httpx.RemoteProtocolError)):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        return 500 <= exc.response.status_code < 600
+    return False
 
 
 def _extract_llm_content(resp: httpx.Response) -> str:
@@ -257,7 +278,15 @@ class IntentService:
         self.keep_alive = (
             settings.ollama_keep_alive if settings and hasattr(settings, "ollama_keep_alive") else None
         )
-        self.timeout_sec = timeout_sec or (settings.llm_timeout_seconds if settings else 30.0)
+        self.timeout_sec = (
+            timeout_sec
+            if timeout_sec is not None
+            else (
+                settings.p4_timeout_seconds
+                if settings and hasattr(settings, "p4_timeout_seconds")
+                else DEFAULT_P4_TIMEOUT_SECONDS
+            )
+        )
         self.policy = policy or load_intent_policy()
         self.fast_classifier = fast_classifier
         self.enable_fast_classifier = bool(settings.enable_fast_classifier) if settings else False
@@ -759,15 +788,33 @@ class IntentService:
             prev_user_utterance=prev_user_utterance,
         )
         body = self._build_request_body(payload)
-        with httpx.Client(timeout=self.timeout_sec) as client:
-            resp = client.post(f"{self.base_url}/api/chat", json=body)
-            resp.raise_for_status()
-            raw = _extract_llm_content(resp)
+        deadline_sec = float(self.timeout_sec)
+        deadline = time.monotonic() + deadline_sec
+        raw = ""
+        for attempt in range(2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise P4ResponseError(f"P4 총시간 마감 초과({deadline_sec:.1f}s)")
+            req_timeout = httpx.Timeout(remaining, connect=min(2.0, remaining))
+            try:
+                with httpx.Client(timeout=req_timeout) as client:
+                    resp = client.post(f"{self.base_url}/api/chat", json=body)
+                    resp.raise_for_status()
+                    raw = _extract_llm_content(resp)
+                break
+            except httpx.HTTPError as exc:
+                if (
+                    attempt == 0
+                    and _is_retryable_p4_http_error(exc)
+                    and (deadline - time.monotonic()) > _P4_MIN_RETRY_REMAINING_SEC
+                ):
+                    continue
+                raise
         return self._finalize_result(
             cleaned_text, raw, prev_slots, rule_slots, t0, slot_states=slot_states, clarify_count=clarify_count
         )
 
-    # 비동기 방식 발화 분석 (FastAPI SSE 스트리밍 엔드포인트용)
+    # 비동기 방식 발화 분석 (FastAPI SSE 스트리밍 에이전트용 — 재시도 포함 단일 총시간 마감 적용)
     async def aanalyze(
         self,
         cleaned_text: str,
@@ -798,11 +845,44 @@ class IntentService:
             prev_user_utterance=prev_user_utterance,
         )
         body = self._build_request_body(payload)
-        async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-            record_payload("intent_prompt", "sent", model=body["model"], messages=body["messages"])
-            resp = await client.post(f"{self.base_url}/api/chat", json=body)
-            resp.raise_for_status()
-            raw = _extract_llm_content(resp)
+        deadline_sec = float(self.timeout_sec)
+        deadline = time.monotonic() + deadline_sec
+        raw = ""
+        try:
+            async with asyncio.timeout(deadline_sec):
+                for attempt in range(2):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("P4 total deadline exceeded")
+                    req_timeout = httpx.Timeout(remaining, connect=min(2.0, remaining))
+                    try:
+                        async with httpx.AsyncClient(timeout=req_timeout) as client:
+                            record_payload("intent_prompt", "sent", model=body["model"], messages=body["messages"])
+                            resp = await client.post(f"{self.base_url}/api/chat", json=body)
+                            resp.raise_for_status()
+                            raw = _extract_llm_content(resp)
+                        break
+                    except httpx.HTTPError as exc:
+                        if (
+                            attempt == 0
+                            and _is_retryable_p4_http_error(exc)
+                            and (deadline - time.monotonic()) > _P4_MIN_RETRY_REMAINING_SEC
+                        ):
+                            continue
+                        raise
+        except TimeoutError as exc:
+            raise P4ResponseError(f"P4 총시간 마감 초과({deadline_sec:.1f}s)") from exc
         return self._finalize_result(
             cleaned_text, raw, prev_slots, rule_slots, t0, slot_states=slot_states, clarify_count=clarify_count
         )
+
+    # 서버 기동 시 P4(Ollama) 모델 예열 — 첫 통화 콜드 스타트 방지용 (생성 토큰 0)
+    async def awarmup(self, *, timeout_sec: float = 30.0) -> float:
+        t0 = time.perf_counter()
+        body: dict = {"model": self.model, "messages": [], "stream": False}
+        if self.keep_alive is not None:
+            body["keep_alive"] = self.keep_alive
+        async with httpx.AsyncClient(timeout=timeout_sec) as client:
+            resp = await client.post(f"{self.base_url}/api/chat", json=body)
+            resp.raise_for_status()
+        return (time.perf_counter() - t0) * 1000.0
