@@ -469,10 +469,11 @@ def extract_all_services_rule(text: str) -> list[str]:
     return found
 
 
-# 동명이지역(경기도 광주시 vs 광주광역시, 강원/경남 고성군, 공통 구 이름) 구분용 정규식
+# 동명이지역(경기도 광주시 vs 광주광역시, 강원/경남 고성군, 공통 구 이름) 및 전남·광주 통합특별시 구분용 정규식
 GYEONGGI_GWANGJU_RE = re.compile(r"경기(?:도)?\s*광주(?:시)?")
+JEONNAM_GWANGJU_MERGED_RE = re.compile(r"전남\s*광주\s*통합\s*특별시")
 GWANGJU_METRO_RE = re.compile(
-    r"광주광역시|(?:전라(?:남도|도)|전남)\s*광주|광주(?:시)?\s*(?:동구|서구|남구|북구|광산구)"
+    r"광주광역시|(?:전라(?:남도|도)|전남)\s*광주(?!\s*통합)|광주(?:시)?\s*(?:동구|서구|남구|북구|광산구)"
 )
 BARE_GWANGJU_RE = re.compile(r"(?<![가-힣])광주(?:시)?(?=\s|$|[.,!?]|에|의|로|이요|이에요|예요|입니다|살|거주)")
 BARE_GOSEONG_RE = re.compile(r"(?<![가-힣])고성(?:군)?(?=\s|$|[.,!?]|에|의|로|이요|이에요|예요|입니다|살|거주)")
@@ -555,7 +556,14 @@ def detect_invalid_region(
             return f"말씀하신 '{sgg}'는 등록된 행정구역에서 확인되지 않습니다. 살고 계신 시·도나 시·군·구 이름을 다시 말씀해 주세요."
 
         # 2) 시·도와 시·군·구가 모두 있는데 서로 소속이 맞지 않는 경우 (예: '부산 은평구')
-        if slots.region_sido and slots.region_sido in SIDO_TO_SIGUNGU:
+        if slots.region_sido == "전남광주통합특별시":
+            merged_valid = set(SIDO_TO_SIGUNGU.get("전라남도", ())) | set(SIDO_TO_SIGUNGU.get("광주광역시", ()))
+            if sgg not in merged_valid:
+                valid_sidos = SIGUNGU_TO_SIDOS.get(sgg, [])
+                if valid_sidos:
+                    expected_str = " 또는 ".join(valid_sidos)
+                    return f"'{sgg}'는 {expected_str}에 속한 지역입니다. 거주하시는 시·도와 시·군·구 이름을 다시 확인해 주시겠어요?"
+        elif slots.region_sido and slots.region_sido in SIDO_TO_SIGUNGU:
             if sgg in SUB_DISTRICTS:
                 expected_sido = SUB_DISTRICTS[sgg][0]
                 if expected_sido != slots.region_sido:
@@ -779,7 +787,7 @@ def _normalize_benefit_status(raw: str) -> Optional[str]:
     for kw, val in [
         ("의료1종", "의료 1종"), ("의료급여1종", "의료 1종"), ("1종", "의료 1종"),
         ("의료2종", "의료 2종"), ("의료급여2종", "의료 2종"), ("2종", "의료 2종"),
-        ("생계급여", "생계"), ("기초수급", "생계"), ("생계수급", "생계"),
+        ("생계급여", "생계"), ("기초생활수급", "생계"), ("기초수급", "생계"), ("생계수급", "생계"),
         ("주거급여", "주거"), ("차상위", "차상위"),
         ("기초연금", "기초연금"), ("노령연금", "기초연금"), ("없음", "없음"),
     ]:
@@ -868,6 +876,67 @@ EXPLICIT_BENEFIT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"주거\s*급여(?:를|는|도)?\s*(?:받고|받는\s*중|타고|수급\s*(?:중|자|하고))"), "주거"),
     (re.compile(r"의료\s*급여(?:는|가|도)?\s*아니.{0,12}(?:일반\s*)?건강\s*보험"), "없음"),
 )
+BENEFIT_NEGATION_RE = re.compile(
+    r"^(?:계층|대상자|수급자|자|급여)?(?:이?가|은|는|도)?(?:아니라|아니고|아닌|아닙|아니에|아냐|말고)"
+)
+UTILITY_WATER_COLLOQUIAL_RE = re.compile(
+    r"물\s*값[^\n]{0,18}(?:감면|할인|깎|면제|지원|보태|얼마)"
+)
+UTILITY_COMPOUND_EXCLUDE_RE = re.compile(
+    r"(?:전기(?:자동)?차|전기이륜차|전기자전거|전기장판|전기요(?!금)|전기매트|전기밥솥|전기포트|전기히터|전기난로|전기톱|전기면도기|전기공사|전기안전|전기배선|전기제품|"
+    r"수도꼭지|수도관|수도배관|수도계량기|수도권|수돗물|하수도|상수도공사|"
+    r"가스레인지|가스렌지|가스밸브|가스누출|가스보일러|가스통|가스안전|가스배관|가스검침|"
+    r"교통사고|교통법규|교통체증|교통안전|교통위반)"
+)
+UTILITY_CANCEL_ACTION_RE = re.compile(
+    r"(?:통신사|인터넷|휴대폰|핸드폰|케이블|유선\s*방송)[^\n]{0,22}(?:해지|끊어|탈퇴|정지|위약금)"
+)
+TV_BILLING_CONTEXT_RE = re.compile(
+    r"(?:수신료|티비\s*요금|TV\s*요금|(?:TV|티비|텔레비전)\s*(?:요금|감면|면제|할인))"
+)
+CABLE_TV_CONTEXT_RE = re.compile(r"케이블\s*(?:TV|티비|방송)|유선\s*방송")
+
+
+def is_non_utility_context(text: str, utility_type: Optional[str] = None) -> bool:
+    """생활요금 감면이 아닌 복합어(전기차·수도꼭지 등) 또는 통신 해지·케이블 방송 문맥인지 판별.
+
+    직전 턴에서 승계된 utility_type이 현재 턴에 재언급되지 않은 경우는 정상(False)으로 유지한다.
+    """
+    if not text:
+        return False
+    compact = text.replace(" ", "")
+    if UTILITY_CANCEL_ACTION_RE.search(text):
+        return utility_type in (None, "통신", "TV")
+    if utility_type == "TV":
+        if CABLE_TV_CONTEXT_RE.search(text):
+            return True
+        if any(k in compact for k in ("TV", "티비", "텔레비전")) and not TV_BILLING_CONTEXT_RE.search(text):
+            return True
+        return False
+    if utility_type:
+        if utility_type == "수도" and UTILITY_WATER_COLLOQUIAL_RE.search(text):
+            return False
+        kws = [kw for kw, val in UTILITY_KEYWORDS if val == utility_type]
+        # 현재 턴에 해당 키워드가 등장했는데 복합어 제거 후 사라진 경우만 오탐으로 판별
+        if any(kw in compact for kw in kws):
+            cleaned = UTILITY_COMPOUND_EXCLUDE_RE.sub(" ", compact)
+            return not any(kw in cleaned for kw in kws)
+    return False
+
+
+def _extract_utility_type(text: str) -> Optional[str]:
+    if UTILITY_CANCEL_ACTION_RE.search(text):
+        return None
+    if UTILITY_WATER_COLLOQUIAL_RE.search(text):
+        return "수도"
+    cleaned = UTILITY_COMPOUND_EXCLUDE_RE.sub(" ", text.replace(" ", ""))
+    for kw, val in UTILITY_KEYWORDS:
+        if kw not in cleaned:
+            continue
+        if val == "TV" and (CABLE_TV_CONTEXT_RE.search(text) or not TV_BILLING_CONTEXT_RE.search(text)):
+            continue
+        return val
+    return None
 SELF_REPAIR_BETWEEN_RE = re.compile(r"아니|말고")
 HOUSING_GENERIC_COMPARE_RE = re.compile(
     r"(?:월세나\s*전세|전세나\s*월세|(?:월세|전세|자가|집)\s*(?:사는|있는)\s*사람"
@@ -966,11 +1035,14 @@ def extract_slots_rule(text: str) -> WelfareSlots:
             data["region_sigungu"] = sgg
             break
 
-    # 동명이지역 '광주' 구분: 경기도 광주시 vs 광주광역시(전남/전라도/5개 구 명시), 단독 '광주'는 미확정 유지
+    # 동명이지역 '광주' 및 '전남광주통합특별시' 구분
+    has_merged_jn_gj = bool(JEONNAM_GWANGJU_MERGED_RE.search(focus_text))
     if not data["region_sido"]:
         if GYEONGGI_GWANGJU_RE.search(focus_text):
             data["region_sido"] = "경기도"
             data["region_sigungu"] = "광주시"
+        elif has_merged_jn_gj:
+            pass  # 시·군·구 추출 후 전라남도 / 광주광역시 / 전남광주통합특별시로 정규화
         elif GWANGJU_METRO_RE.search(focus_text):
             data["region_sido"] = "광주광역시"
             m_gu = re.search(r"(동구|서구|남구|북구|광산구)", focus_text)
@@ -1009,6 +1081,10 @@ def extract_slots_rule(text: str) -> WelfareSlots:
                 unique_sidos = SIGUNGU_TO_SIDOS.get(chosen[2], [])
                 if len(unique_sidos) == 1:
                     data["region_sido"] = unique_sidos[0]
+                elif has_merged_jn_gj and chosen[2] in SIDO_TO_SIGUNGU.get("광주광역시", ()):
+                    data["region_sido"] = "광주광역시"
+    if has_merged_jn_gj and not data["region_sido"]:
+        data["region_sido"] = "전남광주통합특별시"
 
     if age_range := birth_year_age(focus_text):
         lower, upper = age_range.before_birthday, age_range.after_birthday
@@ -1035,13 +1111,23 @@ def extract_slots_rule(text: str) -> WelfareSlots:
         if kw in focus_text and val not in data["household_type"]:
             data["household_type"].append(val)
 
-    # 현재 수급 자격 (@BENEFIT — 명시적 수급 진술 및 명시적 의료급여 부정 건강보험 한정)
+    # 현재 수급 자격 (@BENEFIT — 부정/정정 표현('차상위가 아니라 기초수급자') 배제 및 명시적 진술 한정)
     compact_focus = focus_text.replace(" ", "")
+    benefit_matches: list[tuple[int, int, str]] = []
     for kw, val in BENEFIT_KEYWORDS:
-        _, match, tail = compact_focus.partition(kw)
-        if match and not UNCONFIRMED_BENEFIT_RE.match(tail):
-            data["benefit_status"] = val
-            break
+        for m_ben in re.finditer(re.escape(kw), compact_focus):
+            tail = compact_focus[m_ben.end():]
+            if UNCONFIRMED_BENEFIT_RE.match(tail) or BENEFIT_NEGATION_RE.match(tail):
+                continue
+            benefit_matches.append((m_ben.start(), -len(kw), val))
+    if benefit_matches:
+        benefit_matches.sort(key=lambda item: (item[0], item[1]))
+        chosen_ben = benefit_matches[0]
+        for nxt_ben in benefit_matches[1:]:
+            gap = compact_focus[chosen_ben[0]:nxt_ben[0]]
+            if SELF_REPAIR_BETWEEN_RE.search(gap):
+                chosen_ben = nxt_ben
+        data["benefit_status"] = chosen_ben[2]
     if data["benefit_status"] is None:
         for pat, val in EXPLICIT_BENEFIT_PATTERNS:
             if pat.search(focus_text):
@@ -1070,11 +1156,8 @@ def extract_slots_rule(text: str) -> WelfareSlots:
     elif DISABILITY_REG_RE.search(focus_text):
         data["disability_reg"] = "있음"
 
-    # 감면 대상 요금 항목 (@UTILITY)
-    for kw, val in UTILITY_KEYWORDS:
-        if kw in compact_focus:
-            data["utility_type"] = val
-            break
+    # 감면 대상 요금 항목 (@UTILITY — 전기차·수도꼭지·통신 해지 등 비감면 복합어 배제)
+    data["utility_type"] = _extract_utility_type(focus_text)
 
     # 문의자 역할 (caller_role)
     for role, kws in CALLER_ROLE_KEYWORDS.items():

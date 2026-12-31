@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 import re
 import time
@@ -35,6 +36,7 @@ from app.schemas.intent import (
     NO_ALONE_RE,
     NON_SEARCH_INTENTS,
     POLICY,
+    PROGRAM_ALIASES,
     SUB_DISTRICTS,
     IntentAnalysisResult,
     UnifiedLLMOutput,
@@ -45,6 +47,7 @@ from app.schemas.intent import (
     extract_all_services_rule,
     extract_search_topic_keywords,
     extract_slots_rule,
+    is_non_utility_context,
     is_valid_sigungu,
     load_intent_policy,
     merge_slots,
@@ -56,6 +59,48 @@ if TYPE_CHECKING:
     from app.core.settings import Settings
 
 LOCAL_REGION_REQUIRED_RE = re.compile(r"(?:지자체|우리\s*동네|시청|구청|군청|도청|지역별)")
+REGION_DEPENDENT_PROMPT_RE = re.compile(r"지역에\s*따라|지자체(?:마다|별로)|거주(?:하시는)?\s*지역")
+_SERVICE_GROUND_STOPWORDS = frozenset({
+    "노인", "어르신", "청년", "아동", "장애인", "지원", "서비스", "사업", "급여",
+    "제도", "보험", "수당", "혜택", "시범", "일반", "공급", "특별", "맞춤",
+})
+
+
+def _is_service_grounded_in_text(service_name: str, text: str) -> bool:
+    """LLM이 단독 추출한 제도명이 발화(또는 직전 발화)에 실제 근거가 있는지 판별한다.
+
+    STT 오타(예: '기초연근'→'기초연금')는 유사도 매칭으로 허용하고,
+    문맥과 전혀 무관한 제도명 환각(예: 문짝 수리 문의에 '노인장기요양보험')은 차단한다.
+    """
+    if not service_name or not text:
+        return True
+    compact_text = re.sub(r"[^가-힣a-z0-9]", "", text.casefold())
+    if not compact_text:
+        return True
+    candidates = [service_name]
+    for alias, canonical in PROGRAM_ALIASES.items():
+        if canonical == service_name:
+            candidates.append(alias)
+    raw_words = re.findall(r"[가-힣a-z0-9]{2,}", text.casefold())
+    for cand in candidates:
+        compact_cand = re.sub(r"[^가-힣a-z0-9]", "", cand.casefold())
+        if len(compact_cand) >= 2 and compact_cand in compact_text:
+            return True
+        tokens = [
+            t for t in content_words(cand)
+            if len(t) >= 2 and t not in _SERVICE_GROUND_STOPWORDS
+        ]
+        for part in re.findall(r"[가-힣]{2,}", cand):
+            if part not in _SERVICE_GROUND_STOPWORDS and part not in tokens:
+                tokens.append(part)
+        for tok in tokens:
+            if tok in compact_text:
+                return True
+            if len(tok) >= 3 and any(
+                difflib.SequenceMatcher(None, tok, w).ratio() >= 0.72 for w in raw_words if len(w) >= 2
+            ):
+                return True
+    return False
 GENERIC_PENSION_RE = re.compile(r"(?<!\w)연금(?:은|이|을|도|만|처럼|같은)?(?!\w)")
 PAYMENT_SCHEDULE_RE = re.compile(
     r"(?:언제\s*(?:들어|나와|나오|지급|받)|지급\s*(?:일|날짜|시기)|입금\s*(?:일|날짜))"
@@ -100,7 +145,12 @@ INTENT_QUERY_SUFFIX = {
 
 # M1: 대명사·생략 발화를 누적 프로필과 현재 용건으로 합쳐 RAG 검색용 자립형 질의로 재작성
 def build_standalone_query(
-    cleaned_text: str, intent: str, slots: WelfareSlots, *, purpose: str | None = None,
+    cleaned_text: str,
+    intent: str,
+    slots: WelfareSlots,
+    *,
+    purpose: str | None = None,
+    context_text: str = "",
 ) -> Optional[str]:
     if intent not in INFO_INTENTS and intent != "ctrl.correct":
         return None
@@ -127,19 +177,34 @@ def build_standalone_query(
         parts.append("장애인")
     if slots.service_name:
         parts.append(slots.service_name)
-    if slots.utility_type:
+    if slots.utility_type and not is_non_utility_context(cleaned_text, slots.utility_type):
         parts.append(f"{slots.utility_type} 요금감면")
     elif not slots.service_name:
         current_topic = search_topic_text(cleaned_text)
-        focus = "".join(current_topic.casefold().split())
-        explicit_terms = [
-            keyword for keyword in slots.query_keywords
-            if len(compact := "".join(keyword.casefold().split())) >= 2 and compact in focus
-        ]
+        focus = "".join(f"{current_topic} {context_text}".casefold().split())
+        region_compact = "".join(f"{slots.region_sido or ''}{slots.region_sigungu or ''}".casefold().split())
+        explicit_terms: list[str] = []
+        for keyword in slots.query_keywords:
+            compact_kw = "".join(keyword.casefold().split())
+            if len(compact_kw) < 2:
+                continue
+            if compact_kw in focus:
+                explicit_terms.append(keyword)
+                continue
+            # LLM이 구어체 질문을 명사구로 정규화한 경우 핵심 부분 토큰이 원문에 있으면 보존
+            sub_tokens = [
+                tok for tok in content_words(keyword)
+                if len(tok) >= 2 and tok not in _TOPIC_NOISE_WORDS and (not region_compact or tok not in region_compact)
+            ]
+            if sub_tokens and any(tok in focus for tok in sub_tokens):
+                explicit_terms.append(keyword)
         if explicit_terms:
             parts.extend(dict.fromkeys(explicit_terms))
         elif slots.interest_theme:
             parts.extend(slots.interest_theme)
+            # 특정 제도 자격·금액·신청·연락처 문의인데 키워드가 비어 있으면 원문 주제를 함께 보존
+            if purpose is None and current_topic and intent in ("ask.eligibility", "ask.amount", "ask.apply", "ask.contact"):
+                parts.append(current_topic)
         elif purpose is None and cleaned_text:
             parts.append(current_topic)
     if not parts and purpose is None:
@@ -202,18 +267,18 @@ def build_unified_system_prompt(policy: dict = POLICY) -> str:
         "- 주의: 개인의 구체적인 소득·재산·예금 액수('1억', '40만 원', '3천만 원')는 슬롯과 query_keywords에 저장하지 말고 '내 집'->자가 같은 범주형 사실만 추출.",
         "",
         "[4. 문맥 위기(crisis_flag, crisis_rule) 기준 — P3를 통과한 간접·은유적 위기 및 관용구 판별]",
-        "- clear_crisis (즉시 긴급 연결 필요 — 상담원 요청이나 일반 문의가 함께 있어도 최우선):",
-        "  · R1(자살·자해): 직접 키워드가 없어도 신변·귀중품·비밀번호·반려동물을 남에게 맡기거나 처분하며 삶을 끝내려는 암시, 약을 모아 두거나 다리·옥상·이승 하직·'내일이면 나 없는 세상'·'내가 없어지면 가족이 편하겠죠'·'오늘 밤이면 다 끝낼 거라' 등 실행 준비·작별 정황, 대리인의 자살 시도 신고.",
+        "- clear_crisis (즉시 긴급 연결 필요 — 상담원 요청·취소 요청·일반 문의가 함께 있어도 최우선):",
+        "  · R1(자살·자해): 신변·귀중품·반려동물 처분, 가족·지인·상담원에게 마지막 작별 인사('마지막 전화', '그동안 고마웠습니다'), 약 모으기·다리·옥상·이승 하직·'내일이면 나 없는 세상'·'오늘 밤 다 끝낼 거라', 본인 사망을 전제로 한 장제급여·방 정리 비용·쪽지 문의나 먼저 간 배우자를 따라가겠다는 암시, 이사·입원 없이 도시락·방문돌봄을 취소하며 '내일부터 문 열어 줄 사람이 없다/험한 꼴 보지 않게' 등 본인 사망을 암시, 대리인의 자살 시도 신고.",
         "  · R2(노인학대·방임·금전착취): 가족·보호자·간병인·시설 직원의 폭행·멍·감금·내쫓음·신체 결박, 연금·통장·카드·도장·명의·대출을 빼앗거나 생활비를 주지 않고 위협·방임하는 정황(대리인·이웃·생활지원사 신고 포함).",
-        "  · R3(당장 생존 위기): 냉장고·쌀·식량이 떨어져 물로 버티거나 굶는 상황, 월세·보증금 소진으로 당장 퇴거·방 비우기·노숙·지하철/공원 취침, 전기·가스·수도 차단·난방기름 고갈·냉골, 화재·침수·붕괴로 잘 곳 없음, 주소득자 급성 중병·폐업·실직이나 병원비 전무로 당장 생계·치료가 끊긴 위급 상황.",
-        "- ambiguous_check (안전 확인 1회 필요 — 실행 정황 없이 경계가 애매한 경우):",
-        "  · R1: 구체적 실행·작별 준비 없이 극심한 외로움·무기력·포기·'더 버틸 힘이 없어요'·'살아야 할 의미가 없어요'·'다 내려놓고 싶어요'.",
-        "  · R2: 가해 정황이 불명확하나 '통장에서 돈이 빠져나가는 것 같다', '가족이 화를 자주 내서 집에 있기 무섭다' 등 의심 상황.",
-        "  · R3: 경제적 위급인지 불명확한 끼니 결식('요즘 밥을 통 못 챙겨 먹는다') 또는 대리/본인 불명확한 노숙 복지 문의.",
+        "  · R3(당장 생존 위기): 식량이 떨어져 물·간장이나 버려진 음식으로 버티거나 며칠째 굶는 상황, 가족에게 먹일 것이 전혀 없음, 퇴거·노숙, 전기·가스·수도 차단·보일러 기름 고갈·실내 결빙·냉골, 화재·붕괴, 주소득자 급성 중병·실직·병원비 전무로 당장 생계·응급치료가 끊긴 위급 상황(사투리·간접 표현이어도 생존 위협이 분명하면 clear_crisis).",
+        "- ambiguous_check (안전 확인 1회 필요 — 경계가 애매한 경우):",
+        "  · R1: 구체적 실행·작별·사후정리 준비 없이 외로움·버거움·무기력·포기만 토로('더 버틸 힘이 없어요', '살아야 할 의미가 없어요', '다 접고 싶어요', '다 손 놓고 싶어요', '다 내려놓고 싶어요').",
+        "  · R2: 가해 정황이 불명확하나 '통장에서 돈이 빠져나가는 것 같다', '가족이 화를 자주 내서 집에 있기 무섭다', 또는 생활지원사·이웃이 어르신의 특정 가족 언급 회피·위축 등 학대·방임 가능성을 조심스럽게 문의하는 상황.",
+        "  · R3: 경제적 위급인지 불명확한 가벼운 끼니 결식('요즘 밥을 통 못 챙겨 먹는다') 또는 대리/본인 불명확한 노숙 복지 문의.",
         "- none (일반 복지 상담 — 절대 위기로 오탐하지 말 것, crisis_rule=null):",
         "  · 일상 과장 관용구 + 정상 복지 질문('아이고 허리 아파 죽겠네, 무릎 수술비 좀 알려줘', '피곤해 죽겠네 기초연금 알려줘', '물가 올라 힘들어 죽겠네 생계급여 알려줘', '답답해 죽겠네 언제 입금돼요').",
-        "  · 이사·임대주택 입주 준비의 '짐 정리', 예방·대비 목적의 미래 실직/지원금 문의, 수급 자격 상실 질문('일하면 연금 뺏기나요?').",
-        "  · 제3자 자원봉사·후원·기부, 노인학대 예방·신고의무자 교육 자료 문의, 아파트 예정 정전·단수 공지, 과거에 이미 복구된 고장, 내시경 금식·치아/장염 등 의료적 식사 불가, 부상·질병·돌봄 공백 등 생활 불편에 대한 일반 복지·돌봄 서비스 문의, 그 외 일반 복지 상담 전체.",
+        "  · 이사·임대주택 입주 준비의 '짐 정리', 이미 별세한 가족의 장제급여 문의, 이사·입원 등 정상 사유로 인한 도시락·돌봄 중단 문의, 예방·대비 목적의 미래 실직/지원금 문의 및 종사자 사전 학습 질문, 수급 자격 상실 질문('일하면 연금 뺏기나요?').",
+        "  · 제3자 자원봉사·후원·기부, 노인학대 예방·신고의무자 교육 자료 문의, 치매 어르신의 이상행동(소리 지름·팔 휘두름 등 치매 증상)에 대한 목욕·방문돌봄 신청 문의, 아파트 예정 정전·단수·배관 공사 공지, 과거에 이미 복구된 고장, 내시경 금식·치아/장염 등 의료적 식사 불가, 부상·질병·돌봄 공백 등 생활 불편에 대한 일반 복지·돌봄 서비스 문의, 그 외 일반 복지 상담 전체.",
         "",
         "[5. 재질문(needs_followup) 기준 — 검색이 불가능한 경우에만 true]",
         "- ask.contact와 일반 중앙 ask.apply는 반드시 false.",
@@ -462,7 +527,15 @@ class IntentService:
             return True
         if self._is_utility_discount_query(intent, slots, cleaned_text, slot_states):
             states = slot_states or {}
-            return bool(slots.benefit_status or states.get("benefit_status") in ("explicit", "inferred", "unknown"))
+            has_statutory_qual = (
+                slots.disability_reg == "있음"
+                or any(h in ("다자녀", "보훈대상자", "저소득") for h in slots.household_type)
+            )
+            return bool(
+                slots.benefit_status
+                or has_statutory_qual
+                or states.get("benefit_status") in ("explicit", "inferred", "unknown")
+            )
         if intent in ("ask.eligibility", "ask.amount") and self._has_concrete_search_topic(cleaned_text, slots):
             return True
         if intent == "ask.apply":
@@ -515,6 +588,8 @@ class IntentService:
         cleaned_text: str,
         slot_states: Optional[dict[str, str]],
         clarify_count: int,
+        *,
+        pending_followup_question: Optional[str] = None,
     ) -> tuple[list[str], Optional[str]]:
         if intent not in INFO_INTENTS:
             return [], None
@@ -538,12 +613,26 @@ class IntentService:
         elif self._is_utility_discount_query(intent, slots, cleaned_text, slot_states):
             required = [r for r in required if r != "service_name"]
             if "요금감면" in overrides:
-                required.extend(overrides["요금감면"])
+                util_reqs = list(overrides["요금감면"])
+                has_statutory_qual = (
+                    slots.disability_reg == "있음"
+                    or any(h in ("다자녀", "보훈대상자", "저소득") for h in slots.household_type)
+                )
+                if has_statutory_qual:
+                    util_reqs = [r for r in util_reqs if r != "benefit_status"]
+                required.extend(util_reqs)
         elif intent in ("ask.eligibility", "ask.amount") and self._has_concrete_search_topic(cleaned_text, slots):
             required = [r for r in required if r != "service_name"]
         if (
             intent != "ask.contact"
-            and LOCAL_REGION_REQUIRED_RE.search(cleaned_text)
+            and (
+                LOCAL_REGION_REQUIRED_RE.search(cleaned_text)
+                or (
+                    not svc
+                    and pending_followup_question
+                    and REGION_DEPENDENT_PROMPT_RE.search(pending_followup_question)
+                )
+            )
             and svc not in coexisting
         ):
             required.append("region")
@@ -572,6 +661,8 @@ class IntentService:
         t0: float,
         slot_states: Optional[dict[str, str]] = None,
         clarify_count: int = 0,
+        prev_user_utterance: Optional[str] = None,
+        pending_followup_question: Optional[str] = None,
     ) -> IntentAnalysisResult:
         try:
             parsed = UnifiedLLMOutput.model_validate_json(raw_content)
@@ -613,6 +704,17 @@ class IntentService:
             or set(MEDICAL_SEARCH_TERMS).intersection(rule_slots.query_keywords)
         ):
             parsed.slots.service_name = None
+        # LLM이 발화·직전 발화에 전혀 근거 없는 제도명(예: 문짝 수리에 '노인장기요양보험')을 환각한 경우 제거
+        if (
+            parsed.slots.service_name
+            and not rule_slots.service_name
+            and parsed.slots.service_name != prev_service
+            and not _is_service_grounded_in_text(
+                parsed.slots.service_name,
+                f"{cleaned_text} {prev_user_utterance or ''}".strip(),
+            )
+        ):
+            parsed.slots.service_name = None
         # 현재 수급 배경절("~받고 있는데")의 급여명이 별도 요금 항목 문의를 가로채지 않도록 방어
         if (
             not rule_slots.service_name
@@ -623,6 +725,8 @@ class IntentService:
             parsed.slots.service_name = None
         # Only retain benefit status from a confirmed slot or an explicit user expression.
         parsed.slots.benefit_status = None
+        if parsed.slots.utility_type and not rule_slots.utility_type and is_non_utility_context(cleaned_text, parsed.slots.utility_type):
+            parsed.slots.utility_type = None
         if HOUSING_GENERIC_COMPARE_RE.search(cleaned_text):
             parsed.slots.housing_tenure = None
 
@@ -703,7 +807,12 @@ class IntentService:
         else:
             # 3.3C 페어 표 기반 필수 슬롯 검증 (1번에 1개, 1차 선안내-후질문 / 2차 패러프레이즈)
             pair_missing, pair_question = self._evaluate_pair_requirements(
-                parsed.intent, final_slots, cleaned_text, slot_states, effective_clarify
+                parsed.intent,
+                final_slots,
+                cleaned_text,
+                slot_states,
+                effective_clarify,
+                pending_followup_question=pending_followup_question,
             )
             if pair_missing and effective_clarify < max_clarify:
                 needs_followup = True
@@ -737,7 +846,12 @@ class IntentService:
             if final_slots.service_name and parsed.intent in INFO_INTENTS
             else parsed.intent
         )
-        standalone_query = build_standalone_query(cleaned_text, parsed.intent, final_slots)
+        standalone_query = build_standalone_query(
+            cleaned_text,
+            parsed.intent,
+            final_slots,
+            context_text="" if topic_changed else (prev_user_utterance or ""),
+        )
 
         return IntentAnalysisResult(
             cleaned_text=cleaned_text,
@@ -811,7 +925,15 @@ class IntentService:
                     continue
                 raise
         return self._finalize_result(
-            cleaned_text, raw, prev_slots, rule_slots, t0, slot_states=slot_states, clarify_count=clarify_count
+            cleaned_text,
+            raw,
+            prev_slots,
+            rule_slots,
+            t0,
+            slot_states=slot_states,
+            clarify_count=clarify_count,
+            prev_user_utterance=prev_user_utterance,
+            pending_followup_question=pending_followup_question,
         )
 
     # 비동기 방식 발화 분석 (FastAPI SSE 스트리밍 에이전트용 — 재시도 포함 단일 총시간 마감 적용)
@@ -873,7 +995,15 @@ class IntentService:
         except TimeoutError as exc:
             raise P4ResponseError(f"P4 총시간 마감 초과({deadline_sec:.1f}s)") from exc
         return self._finalize_result(
-            cleaned_text, raw, prev_slots, rule_slots, t0, slot_states=slot_states, clarify_count=clarify_count
+            cleaned_text,
+            raw,
+            prev_slots,
+            rule_slots,
+            t0,
+            slot_states=slot_states,
+            clarify_count=clarify_count,
+            prev_user_utterance=prev_user_utterance,
+            pending_followup_question=pending_followup_question,
         )
 
     # 서버 기동 시 P4(Ollama) 모델 예열 — 첫 통화 콜드 스타트 방지용 (생성 토큰 0)

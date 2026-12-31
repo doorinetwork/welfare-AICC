@@ -12,6 +12,7 @@ import re
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
+from app.guardrails.output_guard import OFFICIAL_PHONE_RE, extract_official_phones
 from app.rag.debug import record, search_stage
 from app.services.errors import ServiceError
 
@@ -40,8 +41,8 @@ SEARCH_STOPWORDS = frozenset({
 })
 
 
-# detail 컬럼의 리스트 문자열에서 전화번호·핵심 연락처만 정제 추출 (첨부파일 URL 제외)
-_DETAIL_PHONE_RE = re.compile(r"(?:0(?:2|[3-6][1-5])-\d{3,4}-\d{4}|1[568]\d{2}-\d{4}|(?<!\d)(?:120|129|132|1339|1355|1388|1397|1523)(?!\d))")
+# detail 컬럼의 리스트 문자열에서 전화번호·핵심 연락처만 정제 추출 (첨부파일 URL 제외, output_guard 공식 번호 패턴과 동기화)
+_DETAIL_PHONE_RE = OFFICIAL_PHONE_RE
 
 
 def _extract_detail_contact(raw_detail: str | None) -> str:
@@ -55,7 +56,7 @@ def _extract_detail_contact(raw_detail: str | None) -> str:
         return ""
     phone_snippets: list[str] = []
     fallback_snippets: list[str] = []
-    for item in parsed[:8]:
+    for item in parsed:
         if isinstance(item, dict):
             for k, v in item.items():
                 key = str(k).strip()
@@ -63,7 +64,7 @@ def _extract_detail_contact(raw_detail: str | None) -> str:
                 if not val or val.startswith(("http://", "https://")) or key.lower().endswith((".pdf", ".hwp", ".hwpx", ".doc", ".docx")):
                     continue
                 entry = f"{key}: {val}"
-                if _DETAIL_PHONE_RE.search(val):
+                if extract_official_phones(val):
                     if entry not in phone_snippets:
                         phone_snippets.append(entry)
                 elif len(fallback_snippets) < 2 and entry not in fallback_snippets:

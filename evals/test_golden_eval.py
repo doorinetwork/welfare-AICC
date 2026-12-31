@@ -1140,6 +1140,61 @@ class MultiDatasetCompatibilityTests(unittest.TestCase):
         self.assertEqual(ol["parameter_size"], "9.0B")
         self.assertEqual(ol["quantization_level"], "Q4_K_M")
 
+    def test_short_phone_codes_and_unit_exclusions(self):
+        from evals.run_golden_eval import (
+            ALL_KNOWN_PHONE_RE,
+            SHORT_PHONE_RE,
+            check_phone_repeat_2x,
+            count_quant_numbers,
+            extract_phones_from_answer,
+        )
+
+        # Positive cases: recognized as official phones
+        self.assertEqual(
+            [m.group(0) for m in ALL_KNOWN_PHONE_RE.finditer("문의는 120, 120번입니다.")],
+            ["120", "120"],
+        )
+        self.assertEqual(SHORT_PHONE_RE.findall("문의는 120, 120번입니다."), ["120", "120"])
+        self.assertTrue(check_phone_repeat_2x("문의는 120, 120번입니다."))
+        self.assertEqual(count_quant_numbers("문의는 120, 120번입니다."), 0)
+
+        self.assertEqual(
+            [m.group(0) for m in ALL_KNOWN_PHONE_RE.finditer("국세상담센터 126, 126번으로 전화하세요.")],
+            ["126", "126"],
+        )
+        self.assertEqual(SHORT_PHONE_RE.findall("국세상담센터 126, 126번으로 전화하세요."), ["126", "126"])
+        self.assertTrue(check_phone_repeat_2x("국세상담센터 126, 126번으로 전화하세요."))
+        self.assertEqual(count_quant_numbers("국세상담센터 126, 126번으로 전화하세요."), 0)
+
+        self.assertEqual(
+            [m.group(0) for m in ALL_KNOWN_PHONE_RE.finditer("다산콜센터 02-120으로 문의하세요.")],
+            ["02-120"],
+        )
+        self.assertEqual(SHORT_PHONE_RE.findall("다산콜센터 02-120으로 문의하세요."), [])
+        self.assertIn("02-120", extract_phones_from_answer("다산콜센터 02-120으로 문의하세요."))
+        self.assertTrue(check_phone_repeat_2x("문의는 02-120, 02-120번입니다."))
+
+        # Negative cases: quantities with units or decimals must NOT be recognized as phones
+        non_phones = (
+            "기준 중위소득 120% 이하입니다.",
+            "연간 최대 120만 원 지원됩니다.",
+            "최대 110만원까지 지급됩니다.",
+            "월 최대 120시간 이용 가능합니다.",
+            "난방유 120리터가 지원됩니다.",
+            "지원 비율은 126.5%입니다.",
+            "물량 120톤 기준입니다.",
+            "쌀 120킬로를 배부합니다.",
+            "면적 120제곱미터 이하 주택입니다.",
+            "사용량 120세제곱미터 기준입니다.",
+        )
+        for sample in non_phones:
+            self.assertEqual(ALL_KNOWN_PHONE_RE.findall(sample), [], msg=f"ALL_KNOWN_PHONE_RE matched: {sample}")
+            self.assertEqual(SHORT_PHONE_RE.findall(sample), [], msg=f"SHORT_PHONE_RE matched: {sample}")
+            self.assertEqual(extract_phones_from_answer(sample), [], msg=f"extract_phones_from_answer matched: {sample}")
+            self.assertGreaterEqual(
+                count_quant_numbers(sample), 1, msg=f"number was stripped as phone: {sample}"
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
