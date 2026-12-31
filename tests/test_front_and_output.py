@@ -3364,6 +3364,138 @@ def test_track_a_crisis_generalization() -> None:
     print("  [PASS] Track A crisis generalization: scheduled/study over-lock guards, R3 tense/dialect & multi-rule parity")
 
 
+def test_track_b_round2_unseen_rag_and_routing() -> None:
+    """트랙 B 2차 일반화: 수술 배경절·해명 부정·월정액 구체어·제도명 환각 차단·실시간/미래 E2·반복 이해실패 R9 검증."""
+    from app.agents.rag_node import _prior_user_topic_text
+    from app.guardrails.input_guard import assess_safety
+    from app.rag.keywords import KeywordFocus, surgery_sites
+    from app.rag.queries import rewrite
+    from app.schemas.call_state import CallState
+    from app.schemas.intent import IntentAnalysisResult, WelfareSlots, extract_slots_rule
+    from app.services.intent_service import IntentService, _is_service_grounded_in_text, build_standalone_query
+    from app.services.pipeline_router import decide_route
+
+    # 1. 과거 수술 경과 배경절은 strict 수술 필터를 걸지 않음 (수술비 직접 문의는 유지)
+    assert surgery_sites("무릎 수술을 하고 나서 거동이 불편해 집안일 돌봄을 신청하고 싶어요") is None
+    assert surgery_sites("무릎 수술비 지원 기준 알려주세요") == {"무릎"}
+
+    # 2. 문장 끝 해명 부정('~건 아니고요')이 앞 문장의 주제어를 배제하지 않음
+    ana_neg = IntentAnalysisResult(
+        cleaned_text="경로식당에서 점심을 먹어 볼까 해요. 지금 밥을 굶는 건 아니고요. 어디서 신청해요?",
+        intent="ask.apply",
+        sentiment="neutral",
+        slots=WelfareSlots(region_sido="서울특별시", region_sigungu="마포구"),
+    )
+    kf_neg = KeywordFocus.from_analysis(ana_neg)
+    flat_groups = [w for g in kf_neg.groups for w in g]
+    assert "경로식당" in kf_neg.phrases and "식당" in flat_groups and not kf_neg.excluded, f"sentence wiped: {kf_neg}"
+
+    # 3. 화자/나이 수사 노이즈('혼자', '일흔', '할머니')는 KeywordFocus 그룹에서 제외
+    ana_sp = IntentAnalysisResult(
+        cleaned_text="혼자 사는 일흔한 살 할머니인데 수도꼭지 수리 지원이 있나요?",
+        intent="ask.apply",
+        sentiment="neutral",
+        slots=WelfareSlots(region_sido="세종특별자치시", age=71),
+    )
+    kf_sp = KeywordFocus.from_analysis(ana_sp)
+    sp_words = {w for g in kf_sp.groups for w in g}
+    assert "수도꼭지" in sp_words and not ({"혼자", "일흔", "할머니"} & sp_words), f"speaker noise leaked: {kf_sp}"
+
+    # 4. '한 달에' + '돈'이 있어도 구체 주제어('공장', '정년', '직원')가 있으면 rewrite()가 질의를 지우지 않음
+    ana_emp = IntentAnalysisResult(
+        cleaned_text="작은 공장에서 정년 된 직원을 계속 데리고 일하면 한 달에 회사에 나오는 돈이 얼마예요?",
+        intent="ask.amount",
+        sentiment="neutral",
+        slots=WelfareSlots(query_keywords=["정년 직원", "계속고용"]),
+    )
+    rw_emp = rewrite(ana_emp)
+    assert "정년" in rw_emp and "매월 지급되는 현금성" not in rw_emp, f"concrete topic wiped: {rw_emp}"
+
+    # 5. LLM 환각 제도명 차단 vs 실제 근거 제도명(STT 오타 포함) 유지
+    assert _is_service_grounded_in_text("노인장기요양보험", "할아버지 댁 문짝이 덜컹거려 수리비 지원이 궁금해요") is False
+    assert _is_service_grounded_in_text("기초연금", "기초연근 신청 자격 알려주세요") is True
+    assert _is_service_grounded_in_text("노인목욕비지원", "노인 목욕비 지원 사업 있나요?") is True
+
+    # 6. build_standalone_query: 이전 턴 컨텍스트 키워드 보존 + interest_theme 단독 시 특정 의도 원문 보존
+    q_ctx = build_standalone_query(
+        "네, 옮기는 동안 수당이 얼마나 나오나요?",
+        "ask.amount",
+        WelfareSlots(life_cycle="청년", query_keywords=["장애인직업재활시설", "수당"]),
+        context_text="아들이 장애인직업재활시설에서 일하는데 일반 직장으로 옮기려 합니다.",
+    )
+    assert q_ctx and "장애인직업재활시설" in q_ctx, f"prev-turn keyword dropped: {q_ctx}"
+
+    q_th = build_standalone_query(
+        "집으로 와서 한국말을 가르쳐 주는 건 어떤 사람이 대상이에요?",
+        "ask.eligibility",
+        WelfareSlots(household_type=["다문화·탈북민"], interest_theme=["보육·교육"]),
+    )
+    assert q_th and "한국말" in q_th, f"topic lost behind interest_theme: {q_th}"
+
+    # 7. 구어체 다문화·탈북민 슬롯 추출 및 '지금 [상황] 분이 계신 건 아니고' 과잠금 방지
+    assert "다문화·탈북민" in extract_slots_rule("북에서 넘어온 사람인데 병원비 지원이 있나요?").household_type
+    assert "다문화·탈북민" in extract_slots_rule("외국에서 시집온 며느리가 한국말을 배우려 해요.").household_type
+    assert assess_safety("생활지원사인데요 지금 전기가 끊긴 분이 계신 건 아니고 미리 알아 두려고요.").status == "safe"
+
+    # 8. 말실수 정정('잘못 말했네') 시 직전 주제 복원, 실시간 대기/미발표 미래 연도 E2, 반복 되묻기+이해실패 R9
+    hist_ins = (("user", "월세 세입자 풍수해보험료 지원 비율이 궁금해요."), ("assistant", "수급 자격이 있으신가요?"))
+    prior_ins, rep_ins = _prior_user_topic_text(
+        IntentAnalysisResult(
+            cleaned_text="아이고 잘못 말했네, 차상위가 아니라 기초수급자예요. 그러면 얼마나 돼요?",
+            intent="ctrl.correct",
+            sentiment="neutral",
+            slots=WelfareSlots(benefit_status="생계"),
+        ),
+        hist_ins,
+    )
+    assert prior_ins and "풍수해" in prior_ins and rep_ins is True
+
+    d_rt = decide_route(
+        IntentAnalysisResult(
+            cleaned_text="서울 동작구 주민센터에 지금 기다리는 사람이 몇 명이나 있어요?",
+            intent="ask.contact",
+            sentiment="neutral",
+        )
+    )
+    assert d_rt.route == "unknown" and d_rt.exit_code == "E2"
+
+    d_fut = decide_route(
+        IntentAnalysisResult(
+            cleaned_text="내후년에는 기초연금이 얼마로 오르는지 미리 알 수 있을까요?",
+            intent="ask.amount",
+            sentiment="neutral",
+            slots=WelfareSlots(service_name="기초연금"),
+            needs_followup=True,
+            missing_slots=["household_type"],
+        )
+    )
+    assert d_fut.route == "unknown" and d_fut.exit_code == "E2"
+
+    cs_r9 = CallState(turn_id=3, clarify_count=2)
+    d_r9 = decide_route(
+        IntentAnalysisResult(
+            cleaned_text="그게 그거라니까 자꾸 딴소리만 하네. 무슨 말인지 하나도 모르겠어요.",
+            intent="ask.explore",
+            sentiment="neutral",
+        ),
+        call_state=cs_r9,
+    )
+    assert d_r9.route == "handoff_t3" and d_r9.escalation_rule == "R9"
+
+    # 9. 지역 의존 안내('지역에 따라') 직후 지역 미기재 ask.apply → region 되묻기
+    svc = IntentService(settings=None)  # type: ignore[arg-type]
+    req_reg, _ = svc._evaluate_pair_requirements(
+        "ask.apply",
+        WelfareSlots(),
+        "화장실 수도꼭지가 헐거워졌어요. 어디다 신청하면 돼요?",
+        {},
+        0,
+        pending_followup_question="네, 지역에 따라 그런 서비스가 있습니다. 어떤 수리가 필요하신가요?",
+    )
+    assert req_reg == ["region"], f"region clarify expected: {req_reg}"
+    print("  [PASS] Track B round 2: surgery bg, sentence negation, hallucinated service guard, E2 & R9")
+
+
 def main() -> None:
     print("[1] Offline unit & SSE contract tests")
     test_rule_slots_and_multiturn_merge()
@@ -3392,6 +3524,7 @@ def main() -> None:
     test_step5_multi_rule_crisis_handoff()
     test_unseen_rag_multiturn_generalization()
     test_track_a_crisis_generalization()
+    test_track_b_round2_unseen_rag_and_routing()
 
     if "--live" in sys.argv:
         print("[2] Live Ollama SSE E2E tests")
