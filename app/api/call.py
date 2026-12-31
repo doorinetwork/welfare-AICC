@@ -94,6 +94,7 @@ async def smooth_phrase(frames, rate, chars=0):
 async def stream_call(socket, events, messages, conversation_id):
     queue = asyncio.Queue()
     message_id = None
+    final_handoff = None
     answer = pending = ''
     send_lock = asyncio.Lock()
 
@@ -131,6 +132,8 @@ async def stream_call(socket, events, messages, conversation_id):
                 if 'message_id' in part:
                     message_id = UUID(part['message_id'])
                 final = bool(part.get('done'))
+                if final and 'handoff' in part:
+                    final_handoff = part['handoff']
                 if final or 'error' in part:
                     message_id = None
                 await send(part)
@@ -155,7 +158,10 @@ async def stream_call(socket, events, messages, conversation_id):
                     queue.put_nowait((chunk, False))
         queue.put_nowait(None)
         await audio
-        await send({'finished': True})
+        finished_event = {'finished': True}
+        if final_handoff is not None:
+            finished_event['handoff'] = final_handoff
+        await send(finished_event)
     finally:
         audio.cancel()
         await asyncio.gather(audio, return_exceptions=True)
