@@ -136,7 +136,7 @@ def make_output_node(
                         if is_m and phone not in mentioned_phones:
                             mentioned_phones.append(phone)
         preferred_phones = mentioned_phones or all_hit_phones
-        allowed_phones = all_hit_phones or None
+        allowed_phones = (mentioned_phones or all_hit_phones) or None
         ensure_phone_repeat = bool(
             hits
             or state.get("retrieval_failure")
