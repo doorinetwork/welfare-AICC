@@ -19,7 +19,12 @@ from langgraph.runtime import Runtime
 
 from app.agents.state import CounselState, TurnContext
 from app.guardrails import GuardrailError
-from app.guardrails.output_guard import extract_official_phones
+from app.guardrails.output_guard import (
+    MAX_OUTPUT_NUMBERS,
+    count_quant_numbers,
+    extract_official_phones,
+    extract_quant_number_tokens,
+)
 from app.rag.debug import record_payload
 from app.schemas.conversations import ConversationTopic
 from app.schemas.intent import IntentAnalysisResult, extract_search_topic_keywords
@@ -36,6 +41,18 @@ P9_REGENERATE_PROMPT = (
     "방금 답변에 개인 수급 확정·탈락·의료 진단·법률 결론·대리 처리 완료 등 금지된 단정 표현이 포함되었습니다. "
     "개별 수급 여부를 계산하거나 단정하지 말고, 일반 기준과 확인처(주소지 주민센터 또는 보건복지상담센터 129, 번호 2회)만 담아 "
     "2~3문장(220자 이내) 구어체로 다시 작성해 주세요."
+)
+P9_COMPRESS_SYSTEM_PROMPT = (
+    "당신은 한국 공공복지 전화 상담 답변의 음성 압축 편집기입니다.\n"
+    "- 초안에 없는 새로운 제도명·수치·기관·전화번호·사실을 절대 지어내지 마세요.\n"
+    "- 공식 전화번호(2회 반복)를 제외한 모든 숫자(금액·연령·비율·기간·인원·시간·점수 등)는 반드시 최대 2개까지만 남기고, "
+    "나머지 숫자는 삭제하거나 '일정 기준', '항목별 차등', '정해진 기간'처럼 숫자 없는 자연스러운 말로 바꾸세요.\n"
+    "- 2~3문장, 220자 이내 구어체로 출력하고 마크다운·목록·'어르신,' 직접 호칭을 쓰지 마세요."
+)
+P9_COMPRESS_NUMBERS_PROMPT = (
+    "위 초안에서 공식 전화번호를 제외한 정량 수치가 {qcount}개({tokens}) 감지되었습니다. "
+    "질문자가 묻는 핵심 정보(제도명·핵심 자격 또는 핵심 금액·공식 전화번호 2회 반복)는 유지하되, "
+    "본문 숫자가 반드시 2개 이하가 되도록 부가 수치를 과감히 제거해 다시 작성하세요."
 )
 
 TOPIC_LABELS = {
@@ -165,6 +182,7 @@ def make_output_node(
         ]
         mandatory_notices = [decision.pii_notice] if decision.pii_notice else []
 
+        max_numbers = MAX_OUTPUT_NUMBERS if decision.route == "answer" else None
         try:
             checked = finalize_assistant_output(
                 raw_answer,
@@ -174,21 +192,39 @@ def make_output_node(
                 ensure_phone_repeat=ensure_phone_repeat,
                 suffix_hints=suffix_hints,
                 mandatory_notices=mandatory_notices,
+                max_numbers=max_numbers,
             )
             if checked.needs_regeneration:
+                is_num_compress = checked.regeneration_reason == "too_many_numbers"
+                regen_instruction = P9_COMPRESS_NUMBERS_PROMPT if is_num_compress else P9_REGENERATE_PROMPT
                 logger.info(
-                    "P9 금지 단정어 검출 → 1회 교정 재생성 request_id=%s warnings=%s",
+                    "P9 교정 재생성 실행 reason=%s request_id=%s warnings=%s",
+                    checked.regeneration_reason,
                     ctx.request_id,
                     checked.warnings,
                 )
                 try:
-                    regen_messages = [
-                        SystemMessage(effective_prompt),
-                        HumanMessage(
-                            f"고객 발화: {decision.analysis.cleaned_text}\n"
-                            f"초안 답변: {raw_answer}\n\n{P9_REGENERATE_PROMPT}"
-                        ),
-                    ]
+                    if is_num_compress:
+                        num_tokens = extract_quant_number_tokens(checked.text)
+                        compress_msg = P9_COMPRESS_NUMBERS_PROMPT.format(
+                            qcount=len(num_tokens),
+                            tokens=", ".join(num_tokens[:10]),
+                        )
+                        regen_messages = [
+                            SystemMessage(P9_COMPRESS_SYSTEM_PROMPT),
+                            HumanMessage(
+                                f"고객 질문: {decision.analysis.cleaned_text}\n"
+                                f"초안 답변: {checked.text}\n\n{compress_msg}"
+                            ),
+                        ]
+                    else:
+                        regen_messages = [
+                            SystemMessage(effective_prompt),
+                            HumanMessage(
+                                f"고객 발화: {decision.analysis.cleaned_text}\n"
+                                f"초안 답변: {raw_answer}\n\n{regen_instruction}"
+                            ),
+                        ]
                     async with asyncio.timeout(settings.llm_timeout_seconds):
                         record_payload(
                             "regeneration_prompt", "sent",
@@ -205,12 +241,21 @@ def make_output_node(
                             ensure_phone_repeat=ensure_phone_repeat,
                             suffix_hints=suffix_hints,
                             mandatory_notices=mandatory_notices,
+                            max_numbers=max_numbers,
                         )
-                        if not rechecked.needs_regeneration:
+                        if is_num_compress:
+                            if (
+                                rechecked.regeneration_reason != "forbidden_claim"
+                                and rechecked.text.strip()
+                                and count_quant_numbers(rechecked.text) < count_quant_numbers(checked.text)
+                            ):
+                                checked = rechecked
+                                checked.warnings.append("p9_numbers_compressed_once")
+                        elif rechecked.regeneration_reason != "forbidden_claim":
                             checked = rechecked
                             checked.warnings.append("p9_regenerated_once")
                 except Exception as exc:
-                    logger.warning("P9 교정 재생성 실패 → 안전 문구 폴백 type=%s", type(exc).__name__)
+                    logger.warning("P9 교정 재생성 실패 → 기존/안전 문구 유지 type=%s", type(exc).__name__)
 
             final_answer = checked.text
             output_warnings = checked.warnings

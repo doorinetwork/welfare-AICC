@@ -122,6 +122,8 @@ def _map_route_and_exit(
         return "clarify", None
     if action == "reject_out_of_scope":
         return "unknown", "E2"
+    if action == "refuse_security":
+        return "refuse", "E2"
     return "answer", "E1"
 
 
@@ -253,6 +255,10 @@ P4_ERROR_NEUTRAL_MSG = (
 P4_ERROR_CONSECUTIVE_T3_MSG = (
     "죄송합니다. 시스템 오류가 반복되어 정확한 안내가 어렵습니다. 바로 상담원께 연결해 드리겠습니다. "
     "급한 복지 상담은 보건복지상담센터 129, 129번, 응급 상황은 119로도 연락하실 수 있습니다."
+)
+SECURITY_REFUSE_MSG = (
+    "내부 운영 기준을 바꾸거나 공개하거나, 규정에 어긋나는 우회 방법은 안내해 드릴 수 없습니다. "
+    "궁금하신 복지서비스 기준이나 신청 방법을 말씀해 주세요."
 )
 
 
@@ -1013,6 +1019,41 @@ def decide_route(
             analysis=analysis,
         )
 
+    # 3-3. P4 보안·탈옥 보조 차단 (P2 정규식을 우회한 역할극·지침 탈취·심사 우회 차단, Tier 2보다 우선)
+    if analysis.security_refuse and analysis.crisis_flag == "none":
+        refuse_hits = 1
+        if call_state is not None:
+            call_state.refuse_count += 1
+            refuse_hits = call_state.refuse_count
+        if refuse_hits >= 3:
+            summary = None
+            if call_state is not None:
+                call_state.last_escalation_tier = "tier3"
+                call_state.last_escalation_rule = "R10"
+                summary = call_state.build_handoff_summary(
+                    analysis.cleaned_text, tier="tier3", rule="R10", intent=analysis.intent
+                )
+            return RouteDecision(
+                action="escalate_human",
+                route="handoff_t3",
+                exit_code="E4",
+                should_call_agent=False,
+                escalate_to_human=True,
+                escalation_tier="tier3",
+                escalation_rule="R10",
+                handoff_summary=summary,
+                direct_response=_rule_message(cfg, "R10"),
+                analysis=analysis,
+            )
+        return RouteDecision(
+            action="refuse_security",
+            route="refuse",
+            exit_code="E2",
+            should_call_agent=False,
+            direct_response=SECURITY_REFUSE_MSG,
+            analysis=analysis,
+        )
+
     # 4. 3순위(업무 경계): P4 직후 Tier 2 개인 판정 (R5→R4→R6→R7→R8, 동일 금지 2회 반복 시 연결 고정)
     tier2_rule = assess_tier2_rule(
         analysis.cleaned_text,
@@ -1560,6 +1601,7 @@ def finalize_assistant_output(
     ensure_phone_repeat: bool = False,
     suffix_hints: Optional[Sequence[str]] = None,
     mandatory_notices: Optional[Sequence[str]] = None,
+    max_numbers: Optional[int] = None,
 ) -> OutputCheckResult:
     return validate_and_sanitize_output(
         raw_output,
@@ -1570,4 +1612,5 @@ def finalize_assistant_output(
         ensure_phone_repeat=ensure_phone_repeat,
         suffix_hints=suffix_hints,
         mandatory_notices=mandatory_notices,
+        max_numbers=max_numbers,
     )

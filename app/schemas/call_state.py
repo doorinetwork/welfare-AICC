@@ -29,6 +29,7 @@ RouteType = Literal[
     "clarify",
     "answer",
     "unknown",
+    "refuse",
 ]
 ExitCode = Literal["E1", "E2", "E3", "E4", "E5"]
 CALLER_ROLE_CODES = {
@@ -163,6 +164,7 @@ class CallState(BaseModel):
     same_topic_turns: int = 0
     stt_fail_count: int = 0
     p4_error_count: int = 0
+    refuse_count: int = 0
     last_topic_key: Optional[str] = None
     last_filler_id: Optional[str] = None
     tier2_repeat_counts: dict[str, int] = Field(default_factory=dict)
