@@ -169,7 +169,11 @@ class UnifiedLLMOutput(BaseModel):
     )
     crisis_rule: Optional[CrisisRuleType] = Field(
         default=None,
-        description="문맥 위기 규칙(r1 자살·자해 / r2 학대·방임 / r3 생존위기, crisis_flag가 none이면 null)",
+        description="문맥 위기 주 규칙(R1 자살·자해 / R2 학대·방임 / R3 생존위기, crisis_flag가 none이면 null)",
+    )
+    secondary_crisis_rules: list[CrisisRuleType] = Field(
+        default_factory=list,
+        description="복합 위기 동반 규칙 목록 (단일 위기·정상이면 [])",
     )
     security_refuse: bool = Field(
         default=False,
@@ -188,6 +192,23 @@ class UnifiedLLMOutput(BaseModel):
             return upper if upper in ("R1", "R2", "R3") else None
         return value
 
+    @field_validator("secondary_crisis_rules", mode="before")
+    @classmethod
+    def _upper_secondary_crisis_rules(cls, value: object) -> list[str]:
+        if not value:
+            return []
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, (list, tuple, set)):
+            return []
+        out: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                u = item.strip().upper()
+                if u in ("R1", "R2", "R3") and u not in out:
+                    out.append(u)
+        return out
+
     @model_validator(mode="after")
     def normalize_and_validate(self) -> "UnifiedLLMOutput":
         # P4 문맥 위기 필드 일관성 정규화 (v2.3 5.3절)
@@ -196,8 +217,14 @@ class UnifiedLLMOutput(BaseModel):
             self.crisis_rule = self.crisis_rule or "R1"
         if self.crisis_flag == "none":
             self.crisis_rule = None
+            self.secondary_crisis_rules = []
         else:
             self.crisis_rule = self.crisis_rule or "R1"
+            order = {"R1": 0, "R2": 1, "R3": 2}
+            self.secondary_crisis_rules = sorted(
+                {r for r in self.secondary_crisis_rules if r != self.crisis_rule},
+                key=lambda r: order[r],
+            )
             self.security_refuse = False
             self.needs_followup = False
             self.missing_slots = []
@@ -261,6 +288,7 @@ class IntentAnalysisResult(BaseModel):
     sentiment: SentimentType
     crisis_flag: CrisisFlagType = "none"
     crisis_rule: Optional[CrisisRuleType] = None
+    secondary_crisis_rules: list[CrisisRuleType] = Field(default_factory=list)
     security_refuse: bool = False
     slots: WelfareSlots = Field(default_factory=WelfareSlots)
     needs_followup: bool = False

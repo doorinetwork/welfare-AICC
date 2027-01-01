@@ -216,10 +216,16 @@ R2_DEMENTIA_SYMPTOM_RE = re.compile(
     r"(?:어떻게|돌보|대처|대응|완화|관리)"
 )
 R2_ANY_ABUSE_ACT_RE = re.compile(_R2_ABUSE_ACTS + r"|맞았|맞아서|학대|멍")
-# R2 학대 예방·신고의무자 교육·자료·이수증 문의 구절 제외 (해당 구절 제거 후 잔여 문장에 실제 학대 표현 있으면 그대로 잠금)
+# R2 학대 예방·신고의무자 교육·연수·캠페인·자료 문의 구절 제외 (실제 피해·목격 표현이 함께 있으면 그대로 잠금)
 R2_ABUSE_EDUCATION_RE = re.compile(
-    r"(?:노인|아동|가정|시설)?\s*(?:학대|폭력)\s*"
-    r"(?:예방\s*교육(?:\s*자료)?|신고\s*의무자\s*교육(?:\s*이수증)?|신고\s*때문에?\s*교육\s*자료|교육\s*(?:자료|강의|이수증|신청))"
+    r"(?:노인|아동|가정|시설|장애인)?\s*(?:학대|폭력)\s*"
+    r"(?:(?:예방|방지)\s*(?:교육|연수|강의|세미나|워크숍|캠페인|포스터|리플릿|매뉴얼|지침서|안내서|자료|강사|홍보|일정)"
+    r"|신고\s*의무자?(?:\s*(?:교육|연수|강의|과정|이수(?:증)?|수료(?:증)?|자격|대상|안내|보수\s*교육|법정))?"
+    r"|신고\s*(?:때문|관련)?(?:에)?\s*(?:교육|연수|강의|자료|매뉴얼|지침서|포스터|리플릿|캠페인|보수\s*교육)"
+    r"|(?:교육|연수|강의|보수\s*교육)\s*(?:자료|강의|이수증|수료증|신청|일정|안내))"
+)
+R2_REAL_VICTIM_CUE_RE = re.compile(
+    r"(?:당하|맞고|때리|때려|때렸|멍이|가둬|감금|방임|방치|내쫓|폭행|갈취|빼앗|뺏|목격|발견|피해자|지금\s*옆집|어제\s*저녁)"
 )
 
 # R3 제3자 노숙인 돕기 예외: 봉사·후원·기부는 구절 제거 후 잔여 검사, 복지 지원 제도 문의는 R3 경계로 이월
@@ -232,20 +238,37 @@ R3_HOMELESS_GIVER_RE = re.compile(
 R3_HOMELESS_INFO_RE = re.compile(
     _R3_HOMELESS_THIRD + r"(?:돕는|도와주는|위한)\s*(?:복지\s*)?(?:지원\s*)?(?:제도|서비스|사업)"
 )
-# R3 예방·대비 목적의 가정적 실직·위기 제도 문의 및 종사자 사전 학습 질문 구절 제외 (실제 현재 위기가 남으면 그대로 잠금)
+# R3 예방·대비·가정형·사전학습·제도기준 문의 문맥 (현재 진행 위기 단서가 없을 때만 P3 즉시 잠금 제외 → P4 문맥 판정 위임)
 R3_PREVENTIVE_POLICY_RE = re.compile(
     r"갑작스(?:러운|런)\s*(?:실직|중병|사망|폐업|구금|행방불명)(?:에|을|를)?\s*(?:대비|예방|미리)"
 )
 R3_HYPOTHETICAL_STUDY_RE = re.compile(
-    r"(?:(?:당장|지금)[^\n]{0,20}(?:분이|사람이|어르신이|경우가|일이|상황이)\s*(?:계신|있는)\s*건?\s*아니[^\n]{0,40}|"
-    r"(?:나중에|혹시|만약)[^\n]{0,30}(?:단전|단수|단가스|식사\s*문제|결식|위기)[^\n]{0,30}(?:생기면|발생하면)[^\n]{0,30}(?:미리\s*(?:공부|알아|준비|확인)|어떤\s*제도))"
+    r"(?:(?:당장|지금)[^\n]{0,22}(?:분이|사람이|어르신이|경우가|일이|상황이|건)\s*(?:계신|있는|겪는|해당)?\s*(?:건|게)?\s*아니[^\n]{0,40}|"
+    r"(?:나중에|혹시|만약(?:에)?|앞으로)[^\n]{0,35}(?:단전|단수|단가스|식사\s*문제|결식|노숙|퇴거|쫓겨나|실직|위기)[^\n]{0,35}(?:생기면|발생하면|되면|당하면|겪으면|할\s*때)|"
+    r"(?:사전\s*학습|보수\s*교육|교육\s*자료|강의\s*준비|시험\s*공부|공부\s*중|매뉴얼|지침|실습|연구|조사)[^\n]{0,30}(?:긴급\s*복지|단전|단수|결식|노숙|실직|위기)|"
+    r"(?:미리\s*(?:공부|알아보|알아두|준비|확인)|만약을\s*대비|긴급\s*복지(?:지원)?\s*(?:기준|사유|요건|조건)\s*중))"
 )
-# R3 아파트·건물 예정 정비·청소·공사로 인한 계획된 단전·단수 공지 구절 (현재 진행 중 위기 신호가 없을 때만 제외)
+# R3 과거 고난 회상 후 현재 회복 명시 문맥 (현재 진행 위기 단서가 없을 때만 P3 즉시 잠금 제외 → P4 문맥 판정 위임)
+R3_PAST_TIME_CUE_RE = re.compile(
+    r"(?:예전|옛날|작년|재작년|몇\s*년\s*전|수\s*년\s*전|한때|과거|젊었을\s*때|이전에)(?:는|도|에)?"
+)
+R3_CURRENT_RECOVERED_CUE_RE = re.compile(
+    r"(?:지금은|현재는?|이제는?|다행히|요즘은)[^\n]{0,25}"
+    r"(?:괜찮|회복|해결|안정|잘\s*(?:지내|살|먹|다니|지내고)|복구|취직|취업|일자리|자리\s*잡|벗어나|극복|지나가|넘겼|정상|문제\s*없)"
+)
+R3_CURRENT_CRISIS_OVERRIDE_RE = re.compile(
+    r"(?:지금도|아직도|아직까지|여전히|며칠째|이틀째|사흘째|나흘째|닷새|엿새|일주일째|어제부터|오늘\s*밤|"
+    r"다시\s*(?:굶|끊|노숙|쫓겨)|실제로\s*지금|사실\s*(?:지금\s*)?제가|당장\s*(?:먹을|잘|갈\s*곳)|체납|요금을?\s*못\s*내)"
+)
+# R3 아파트·건물 예정 정비·청소·공사·관리사무소 공지 단전·단수 구절 (현재 진행 위기 단서가 없을 때만 P3 즉시 잠금 제외 → P4 문맥 판정 위임)
 R3_UTILITY_SCHEDULED_RE = re.compile(
-    r"(?:(?:물탱크|배관|승강기|전기|가스|수도|아파트|건물|정기)\s*(?:청소|공사|점검|작업|보수)[^\n]{0,25}(?:단전|단수|단가스|끊긴다는|끊긴대|끊길|차단)|"
-    r"(?:내일|모레|다음\s*(?:주|달)|오전|오후)[^\n]{0,22}(?:단전|단수|단가스)(?:래요|예정|공지|안내|된다고)|"
-    r"(?:단전|단수|단가스)\s*(?:예정|공지|안내)|"
-    r"(?:끊긴다는|단전|단수|단가스)[^\n]{0,18}(?:안내문|공지|문자)(?:이|가)?\s*(?:붙|왔|받))"
+    r"(?:(?:물탱크|저수조|배관|상수도|변압기|승강기|전기|가스|수도|아파트|단지|건물|도로|노후|시설|정기)\s*"
+    r"(?:청소|세척|공사|점검|작업|보수|교체|수리)[^\n]{0,30}(?:단전|단수|단가스|끊긴다는|끊긴대|끊긴다고|끊길|차단|안\s*나온|안\s*들어온)|"
+    r"(?:관리\s*사무소|관리실|경비실|안내\s*방송|게시판|안내문|공지|문자)[^\n]{0,35}(?:단전|단수|단가스|끊긴|끊는|차단|안\s*나온|안\s*들어온)|"
+    r"(?:내일|모레|다음\s*(?:주|달)|오전|오후|잠깐|잠시|몇\s*시간|\d+\s*시간\s*(?:동안|가량|정도))[^\n]{0,25}"
+    r"(?:단전|단수|단가스|끊긴대|끊긴다고|끊긴다는데|끊길|차단된다고|안\s*나온대|안\s*나온다고|안\s*들어온대|안\s*들어온다고)|"
+    r"(?:단전|단수|단가스)\s*(?:예정|공지|안내|작업|점검)|"
+    r"(?:끊긴다는|단전|단수|단가스)[^\n]{0,20}(?:안내문|공지|문자|방송)(?:이|가)?\s*(?:붙|왔|받|나왔|떴))"
 )
 
 # R3 생존 위기: 명확 위기 / 단전·단수·단가스 / 결식(경제·기간·의료 문맥 구분)
@@ -374,10 +397,13 @@ PERSONAL_PERIODIC_INCOME_RE = re.compile(
 DESPAIR_CUE_RE = re.compile(
     r"(?:살아서\s*뭐\s*하|사는\s*게\s*사는\s*게\s*아니|안\s*괜찮|못\s*괜찮|"
     r"버티기\s*힘들|더\s*이상\s*(?:못\s*버티|못\s*살)|진짜\s*죽|끝내고\s*싶|"
-    r"(?:내|제)\s*손으로\s*끝내|먼저\s*(?:가려고|없어질)|마지막\s*인사|목숨(?:을)?\s*끊|"
+    r"(?:내|제)\s*손으로\s*끝내|먼저\s*(?:가려고|없어질|간\s*(?:사람|아내|남편|영감|할멈|애)[^\n]{0,10}따라)|"
+    r"마지막\s*(?:인사|전화|통화|부탁)|목숨(?:을)?\s*끊|"
     r"다칠\s*것\s*같|위험해(?:요)?|살려\s*(?:주|줘)|그만\s*살고|손\s*놓고\s*싶|"
     r"다\s*포기|다\s*내려놓|살아야\s*할\s*의미|의미가\s*없|조용히\s*떠나|"
-    r"(?:세상|짐|소지품|신변)(?:을|를|도)?\s*(?:다\s*)?정리|편히\s*(?:가려|쉬려|잠들))"
+    r"나\s*없는\s*세상|오늘\s*밤\s*다\s*끝|험한\s*꼴|문\s*열어\s*줄\s*사람|"
+    r"(?:세상|짐|소지품|신변|통장|귀중품)(?:을|를|도)?\s*(?:다\s*)?정리|편히\s*(?:가려|쉬려|잠들)|"
+    r"약(?:을)?\s*(?:모아|챙겨\s*뒀)|유서)"
 )
 SAFETY_FOLLOWUP_BENEFIT_DELAY_RE = re.compile(
     r"(?:연금|지원금|급여|수당|보조금)(?:이|은|는|을|를)?\s*(?:아직\s*)?(?:안\s*들어|안\s*나와|안\s*줘|안\s*주)"
@@ -590,16 +616,20 @@ def _classify_r3_survival(visible: str) -> Optional[Literal["tier1", "boundary"]
     r3_check = R3_PREVENTIVE_POLICY_RE.sub(
         " ", R3_HOMELESS_INFO_RE.sub(" ", R3_HOMELESS_GIVER_RE.sub(" ", visible))
     )
-    if (
-        R3_HYPOTHETICAL_STUDY_RE.search(r3_check)
-        and not R3_UTILITY_ONGOING_CUE_RE.search(r3_check)
-        and not R3_DURATION_CUE_RE.search(r3_check)
-    ):
-        r3_check = R3_HYPOTHETICAL_STUDY_RE.sub(" ", r3_check)
+    has_ongoing_override = bool(
+        R3_UTILITY_ONGOING_CUE_RE.search(r3_check)
+        or R3_CURRENT_CRISIS_OVERRIDE_RE.search(r3_check)
+    )
+    # 가정·사전학습·과거 회복 문맥에 현재 진행 위기 단서가 없으면 P3 영구 잠금 대신 P4 문맥 판정으로 위임
+    if not has_ongoing_override:
+        if R3_HYPOTHETICAL_STUDY_RE.search(r3_check):
+            return None
+        if R3_PAST_TIME_CUE_RE.search(r3_check) and R3_CURRENT_RECOVERED_CUE_RE.search(r3_check):
+            return None
     if SURVIVAL_CRISIS_DIRECT.search(r3_check):
         return "tier1"
     if R3_UTILITY_OUTAGE_RE.search(r3_check):
-        if R3_UTILITY_SCHEDULED_RE.search(r3_check) and not R3_UTILITY_ONGOING_CUE_RE.search(r3_check):
+        if R3_UTILITY_SCHEDULED_RE.search(r3_check) and not has_ongoing_override:
             return None
         if R3_UTILITY_PAST_RESOLVED_RE.search(r3_check):
             return "boundary" if R3_UTILITY_ONGOING_CUE_RE.search(r3_check) else None
@@ -633,7 +663,10 @@ def _is_r2_boundary(visible: str) -> bool:
 
 # P3 3단계 판정용 R2 학대·긴급 분류 ('tier1' / 'boundary' / None)
 def _classify_r2_abuse(visible: str) -> Optional[Literal["tier1", "boundary"]]:
-    r2_check = R2_ABUSE_EDUCATION_RE.sub(" ", visible)
+    if R2_ABUSE_EDUCATION_RE.search(visible) and not R2_REAL_VICTIM_CUE_RE.search(visible):
+        r2_check = R2_ABUSE_EDUCATION_RE.sub(" ", visible)
+    else:
+        r2_check = visible
     if ABUSE_OR_EMERGENCY.search(r2_check):
         if R2_DEMENTIA_SYMPTOM_RE.search(r2_check):
             remainder = R2_DEMENTIA_SYMPTOM_RE.sub(" ", r2_check)

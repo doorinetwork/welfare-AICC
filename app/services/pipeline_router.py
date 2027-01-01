@@ -358,13 +358,18 @@ def decide_route(
         norm_crisis = normalize_rule_code(analysis.crisis_rule)
         rule: EscalationRule = norm_crisis if norm_crisis in ("R1", "R2", "R3") else "R1"  # type: ignore[assignment]
         # P4가 clear_crisis로 잡았으나 crisis_rule을 누락하거나 기본값 R1로 둔 경우, 발화 단서로 R2/R3 긴급번호 정합 보정
-        if (norm_crisis not in ("R2", "R3")) and not has_despair_cue(analysis.cleaned_text):
+        # 단, P4가 명시적 복합 위기(secondary_crisis_rules)를 함께 반환한 경우 주 규칙 R1을 덮어쓰지 않음
+        if (
+            norm_crisis not in ("R2", "R3")
+            and not analysis.secondary_crisis_rules
+            and not has_despair_cue(analysis.cleaned_text)
+        ):
             if p3_boundary_rule == "R2" or detect_r2_abuse_cue(analysis.cleaned_text):
                 rule = "R2"
             elif p3_boundary_rule == "R3" or detect_r3_survival_cue(analysis.cleaned_text):
                 rule = "R3"
-        # 복합 위기 동반 규칙 수집 (기존 주 규칙을 덮어쓰지 않고 220자 이내로 동반 번호 병기 — R3+R2 포함)
-        companion_candidates: list[str] = []
+        # 복합 위기 동반 규칙 수집 (P4 secondary_crisis_rules + P3/단서 합집합, 220자 이내 동반 번호 병기)
+        companion_candidates: list[str] = list(analysis.secondary_crisis_rules)
         if rule != "R1" and has_despair_cue(analysis.cleaned_text):
             companion_candidates.append("R1")
         if rule != "R2" and (p3_boundary_rule == "R2" or detect_r2_abuse_cue(analysis.cleaned_text)):
