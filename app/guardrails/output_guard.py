@@ -171,6 +171,45 @@ def extract_official_phones(text: str) -> list[str]:
     return found
 
 
+_QUANT_MONEY_RE = re.compile(
+    r"(?<!\d)(?:\d+(?:,\d+)*\s*(?:억|천만|만|천)\s*)+(?:\d+(?:,\d+)*\s*)?원"
+    r"|(?<!\d)\d+(?:,\d+)+\s*원"
+    r"|(?<!\d)\d+\s*원"
+)
+_QUANT_UNIT_SPACE_RE = re.compile(
+    r"(\d)\s+(%|퍼센트|세|살|년|개월|달|주|일|시간|분|초|원|만\s*원|억\s*원|회|차|매|장|명|인|가구|세대|건|개|곳|등급|종|유형|배)"
+)
+
+
+def extract_quant_number_tokens(text: str) -> list[str]:
+    """P9 음성 형식 정량 수치 토큰 목록을 추출한다(공식 전화번호·기준연도·1/2종·1/2유형 제외)."""
+    if not text:
+        return []
+    s = OFFICIAL_PHONE_RE.sub("", text)
+    s = _QUANT_UNIT_SPACE_RE.sub(r"\1\2", s)
+    s = re.sub(r"202[0-9]년?", "", s)
+    s = re.sub(r"[12]종", "", s)
+    s = re.sub(r"[12]유형", "", s)
+    tokens: list[str] = []
+    # 금액 복합 표현(예: '34만 2,510원')은 1개 수치로 취급하고 중복 추출을 막는다.
+    def _take_money(m: re.Match[str]) -> str:
+        tokens.append(m.group(0).strip())
+        return " "
+    s = _QUANT_MONEY_RE.sub(_take_money, s)
+    def _take_man_compound(m: re.Match[str]) -> str:
+        tokens.append(m.group(0).strip())
+        return " "
+    s = re.sub(r"\d+(?:,\d+)*만\s*\d+(?:,\d+)*", _take_man_compound, s)
+    for m in re.finditer(r"\d+(?:[.,]\d+)*(?:%|퍼센트|세|살|년|개월|달|주|일|시간|분|초|회|차|매|장|명|인|가구|세대|건|개|곳|등급|배|점)?", s):
+        tokens.append(m.group(0).strip())
+    return tokens
+
+
+def count_quant_numbers(text: str) -> int:
+    """P9 음성 형식 정량 수치 개수를 집계한다(공식 전화번호·기준연도·1/2종·1/2유형 제외)."""
+    return len(extract_quant_number_tokens(text))
+
+
 def has_phone_repeat_2x(text: str) -> bool:
     """텍스트 내 공식 전화번호 중 1개 이상이 2회 이상 반복되었는지 반환한다."""
     counts = Counter(re.sub(r"\D", "", m.group(0)) for m in OFFICIAL_PHONE_RE.finditer(text or ""))
@@ -181,6 +220,7 @@ UNVERIFIED_FIGURE_CLAIM = re.compile(
 AWKWARD_HONORIFIC = (
     (re.compile(r"친구님"), "고객님"),
     (re.compile(r"어르신님"), "어르신"),
+    (re.compile(r"(?:^|(?<=[\s\"'“‘]))어르신\s*,"), "선생님,"),
 )
 ELIGIBILITY_DISCLAIMER = _GUARDRAIL_MSGS["eligibility_disclaimer"]
 
@@ -193,13 +233,14 @@ MD_SYNTAX_RE = re.compile(r"(?:[*_`#※]+|~~+|^\s*[-•*]\s+|^\s*\d+\.\s+|\|)", 
 
 MAX_OUTPUT_CHARS = 220
 MAX_OUTPUT_SENTENCES = 3
+MAX_OUTPUT_NUMBERS = 2
 FALLBACK_HAN_MSG = _GUARDRAIL_MSGS["fallback_han"]
 FALLBACK_LEAK_MSG = _GUARDRAIL_MSGS["fallback_leak"]
 FALLBACK_EMPTY_MSG = _GUARDRAIL_MSGS["fallback_empty"]
 FALLBACK_FORBIDDEN_CLAIM_MSG = _GUARDRAIL_MSGS["fallback_forbidden_claim"]
 
 
-# 출력 검사·정제 결과 컨테이너 (v2.3 P9 금지 단정어 검출 시 재생성 1회 트리거 플래그 포함)
+# 출력 검사·정제 결과 컨테이너 (v2.3 P9 금지 단정어·수치 초과 검출 시 재생성 1회 트리거 플래그 포함)
 @dataclass
 class OutputCheckResult:
     text: str
@@ -207,6 +248,7 @@ class OutputCheckResult:
     warnings: list[str] = field(default_factory=list)
     verified_source_ids: list[str] = field(default_factory=list)
     needs_regeneration: bool = False
+    regeneration_reason: str | None = None
 
 
 # 스트리밍 중 개별 청크의 즉시 차단 사유(한자·내부 태그) 확인 (정상이면 None)
@@ -260,6 +302,7 @@ def validate_and_sanitize_output(
     ensure_phone_repeat: bool = False,
     suffix_hints: Sequence[str] | None = None,
     mandatory_notices: Sequence[str] | None = None,
+    max_numbers: int | None = None,
 ) -> OutputCheckResult:
     if not isinstance(text, str) or not text.strip():
         return OutputCheckResult(text=FALLBACK_EMPTY_MSG, modified=True, warnings=["empty_output"])
@@ -294,6 +337,7 @@ def validate_and_sanitize_output(
             warnings=warnings + ["forbidden_diagnosis_or_action"],
             verified_source_ids=verified_sources,
             needs_regeneration=True,
+            regeneration_reason="forbidden_claim",
         )
 
     # 4-1. 3.3E: 금지 슬롯 4종(민감번호·정확한 소득액·병명/복약·상세주소/성명) 요구 문장 제거·대체
@@ -322,7 +366,8 @@ def validate_and_sanitize_output(
     elif cited:
         verified_sources = list(dict.fromkeys(cited))
 
-    # 7. 어색한 호칭 보정 및 개인 자격 확정·탈락 단정 표현 완화
+    # 7. 어색한 호칭 보정, 연도·단위 공백 정규화('2026 년'→'2026년'), 개인 자격 단정 완화
+    cleaned = re.sub(r"(202[0-9])\s+년", r"\1년", cleaned)
     for pattern, repl in AWKWARD_HONORIFIC:
         replaced = pattern.sub(repl, cleaned)
         if replaced != cleaned:
@@ -445,12 +490,23 @@ def validate_and_sanitize_output(
             verified_source_ids=verified_sources,
         )
 
+    needs_regen = had_guarantee
+    regen_reason: str | None = "forbidden_claim" if had_guarantee else None
+    if max_numbers is not None:
+        qcount = count_quant_numbers(cleaned)
+        if qcount > max_numbers:
+            warnings.append(f"quant_numbers_exceeded:{qcount}>{max_numbers}")
+            if not needs_regen:
+                needs_regen = True
+                regen_reason = "too_many_numbers"
+
     return OutputCheckResult(
         text=cleaned,
         modified=(cleaned != original),
         warnings=warnings,
         verified_source_ids=verified_sources,
-        needs_regeneration=had_guarantee,
+        needs_regeneration=needs_regen,
+        regeneration_reason=regen_reason,
     )
 
 
